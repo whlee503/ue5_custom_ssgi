@@ -11,7 +11,9 @@ Custom SSGI 자동 측정 하네스.
   3. 디버그 뷰별 스크린샷을 Saved/Screenshots/SSGIBench/ 에 저장한다.
   4. 종료한다.
 
-카메라는 PlayerStart에 고정되어 있으므로 같은 맵/해상도면 매번 같은 화면을 측정한다.
+카메라는 PlayerStart에서 시작하고, 시작하자마자 플레이어 입력(시점/이동)을 막는다.
+-game 창은 마우스를 잡으므로, 막지 않으면 측정 중 마우스가 움직이면 실행마다 화면이 달라진다.
+측정할 때마다 카메라 위치를 로그에 남겨 같은 화면인지 확인할 수 있게 한다.
 """
 
 import os
@@ -63,6 +65,7 @@ def build_schedule():
 class Runner:
     def __init__(self):
         self.frame = 0
+        self.input_locked = False
         self.schedule = build_schedule()
         self.handle = unreal.register_slate_post_tick_callback(self.tick)
         unreal.log("[SSGIBench] started, {} scheduled commands".format(len(self.schedule)))
@@ -78,12 +81,32 @@ class Runner:
         unreal.log_warning("[SSGIBench] no player controller found, sending command without world context")
         return None
 
+    def lock_input(self, controller):
+        if self.input_locked or controller is None:
+            return
+        controller.set_ignore_look_input(True)
+        controller.set_ignore_move_input(True)
+        self.input_locked = True
+        unreal.log("[SSGIBench] player input locked")
+
+    @staticmethod
+    def log_camera(controller):
+        if controller is None or controller.player_camera_manager is None:
+            return
+        camera = controller.player_camera_manager
+        unreal.log("[SSGIBench] camera location {} rotation {}".format(
+            camera.get_camera_location(), camera.get_camera_rotation()))
+
     def tick(self, delta_seconds):
         self.frame += 1
+        controller = self.world_context() if (not self.input_locked or self.schedule) else None
+        self.lock_input(controller)
         while self.schedule and self.schedule[0][0] <= self.frame:
             _, cmd = self.schedule.pop(0)
             unreal.log("[SSGIBench] frame {}: {}".format(self.frame, cmd))
-            unreal.SystemLibrary.execute_console_command(self.world_context(), cmd)
+            if cmd == "ProfileGPU" or cmd.startswith("HighResShot"):
+                self.log_camera(controller)
+            unreal.SystemLibrary.execute_console_command(controller, cmd)
         if not self.schedule:
             unreal.unregister_slate_post_tick_callback(self.handle)
 
