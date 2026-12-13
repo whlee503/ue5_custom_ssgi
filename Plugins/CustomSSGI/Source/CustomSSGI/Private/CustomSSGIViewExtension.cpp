@@ -61,6 +61,14 @@ static TAutoConsoleVariable<float> CVarCustomSSGIPhiLuminance(
 	TEXT("differences; lower keeps more detail but leaves more noise. Default 4 (SVGF paper)."),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarCustomSSGIHalfRes(
+	TEXT("r.CustomSSGI.HalfRes"), 1,
+	TEXT("Trace and denoise resolution.\n")
+	TEXT(" 0: full resolution\n")
+	TEXT(" 1: half resolution (1/4 of the pixels) with a joint bilateral upsample at composite (default).\n")
+	TEXT("    Lighting is demodulated, so albedo/texture detail stays at full resolution."),
+	ECVF_RenderThreadSafe);
+
 static TAutoConsoleVariable<int32> CVarCustomSSGIDebugView(
 	TEXT("r.CustomSSGI.DebugView"), 0,
 	TEXT("Debug visualization of the SSGI pipeline (output only, history keeps updating).\n")
@@ -74,6 +82,16 @@ static TAutoConsoleVariable<int32> CVarCustomSSGIDebugView(
 	TEXT(" 7: relative standard deviation fed to the a-trous filter (white: treated as noise, blurred wide)"),
 	ECVF_RenderThreadSafe);
 
+// ================== 트레이스 해상도 파라미터 (모든 패스 공유) ==================
+// 셰이더의 "Half" 텍스처/좌표는 트레이스 해상도다. r.CustomSSGI.HalfRes=0이면 DownsampleFactor=1로 풀 해상도와 같다.
+BEGIN_SHADER_PARAMETER_STRUCT(FCustomSSGIResolutionParameters, )
+	SHADER_PARAMETER(int32, DownsampleFactor)
+	SHADER_PARAMETER(FIntPoint, HalfViewRectMin)
+	SHADER_PARAMETER(FIntPoint, HalfViewRectMax)       // 양끝 포함
+	SHADER_PARAMETER(FVector2f, FullToHalfUV)
+	SHADER_PARAMETER(FVector4f, HalfBilinearUVMinMax)
+END_SHADER_PARAMETER_STRUCT()
+
 // ================== Pass 1: 레이 마칭 (MainPS) ==================
 class FCustomSSGIShaderPS : public FGlobalShader
 {
@@ -86,6 +104,7 @@ class FCustomSSGIShaderPS : public FGlobalShader
 
 		// 엔진이 관리하는 씬 텍스처(G-Buffer) 묶음
 		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCustomSSGIResolutionParameters, Resolution)
 
 		// 현재 렌더링 중인 씬 컬러 (히트 지점 radiance 샘플링용)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, MySceneColor)
@@ -110,7 +129,9 @@ class FCustomSSGITemporalPS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCustomSSGIResolutionParameters, Resolution)
 
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HalfDepthTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisyDiffuseTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryDiffuseTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryMetaTexture)
@@ -135,7 +156,9 @@ class FCustomSSGIVariancePS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCustomSSGIResolutionParameters, Resolution)
 
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HalfDepthTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, IntegratedTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, CurrentMetaTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PackedNormalTexture)
@@ -155,7 +178,9 @@ class FCustomSSGIAtrousPS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCustomSSGIResolutionParameters, Resolution)
 
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HalfDepthTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, AtrousInputTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PackedNormalTexture)
 
@@ -177,12 +202,16 @@ class FCustomSSGICompositePS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCustomSSGIResolutionParameters, Resolution)
 
 		// 원본 화면 (최종 합성용)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, MySceneColor)
 		SHADER_PARAMETER_SAMPLER(SamplerState, MySceneColorSampler)
 
+		// 하프 해상도 결과 + 업샘플용 하프 해상도 기하
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FilteredTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HalfDepthTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PackedNormalTexture)
 
 		// 디버그 뷰 전용 입력
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisyDiffuseTexture)
@@ -230,15 +259,44 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					const FIntRect ViewRect = SceneColor.ViewRect;
 					FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
 
-					// GI/중간 결과 텍스처 Desc. 씬 컬러 포맷에 기대지 않고 FP16 RGBA로 명시한다
+					// 트레이스 해상도: 레이 마칭부터 à-trous까지 하프 해상도(픽셀 1/4)로 돌리고 합성에서 업샘플한다.
+					// 알베도를 분리해 두었으므로 저해상도로 다루는 건 부드러운 조명 L뿐이다.
+					const int32 DownsampleFactor = CVarCustomSSGIHalfRes.GetValueOnRenderThread() != 0 ? 2 : 1;
+					const FIntPoint FullExtent = SceneColor.Texture->Desc.Extent;
+					const FIntPoint HalfExtent = FIntPoint::DivideAndRoundUp(FullExtent, DownsampleFactor);
+					const FIntRect HalfViewRect(ViewRect.Min / DownsampleFactor, FIntPoint::DivideAndRoundUp(ViewRect.Max, DownsampleFactor));
+
+					FCustomSSGIResolutionParameters ResolutionParams;
+					ResolutionParams.DownsampleFactor = DownsampleFactor;
+					ResolutionParams.HalfViewRectMin = HalfViewRect.Min;
+					ResolutionParams.HalfViewRectMax = HalfViewRect.Max - FIntPoint(1, 1);
+					// 풀 해상도 버퍼 UV -> 하프 해상도 버퍼 UV (버퍼 크기가 홀수면 1이 아니다)
+					ResolutionParams.FullToHalfUV = FVector2f(
+						float(FullExtent.X) / float(DownsampleFactor * HalfExtent.X),
+						float(FullExtent.Y) / float(DownsampleFactor * HalfExtent.Y));
+					ResolutionParams.HalfBilinearUVMinMax = FVector4f(
+						(HalfViewRect.Min.X + 0.5f) / HalfExtent.X, (HalfViewRect.Min.Y + 0.5f) / HalfExtent.Y,
+						(HalfViewRect.Max.X - 0.5f) / HalfExtent.X, (HalfViewRect.Max.Y - 0.5f) / HalfExtent.Y);
+
+					// GI/중간 결과 텍스처 Desc (트레이스 해상도). 씬 컬러 포맷에 기대지 않고 FP16 RGBA로 명시한다
 					// (알파에 분산/깊이 등을 저장하므로 알파 채널이 없는 R11G11B10이면 안 된다).
 					const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(
-						SceneColor.Texture->Desc.Extent, PF_FloatRGBA, FClearValueBinding::Black,
+						HalfExtent, PF_FloatRGBA, FClearValueBinding::Black,
 						TexCreate_RenderTargetable | TexCreate_ShaderResource);
 
 					// 패킹된 노멀 Desc (R10G10B10A2: 탭당 4바이트)
 					const FRDGTextureDesc NormalDesc = FRDGTextureDesc::Create2D(
-						Desc.Extent, PF_A2B10G10R10, FClearValueBinding::Black,
+						HalfExtent, PF_A2B10G10R10, FClearValueBinding::Black,
+						TexCreate_RenderTargetable | TexCreate_ShaderResource);
+
+					// 대표 픽셀의 뷰 깊이 Desc (cm, FP32: 위치 복원 정밀도 유지)
+					const FRDGTextureDesc DepthDesc = FRDGTextureDesc::Create2D(
+						HalfExtent, PF_R32_FLOAT, FClearValueBinding::Black,
+						TexCreate_RenderTargetable | TexCreate_ShaderResource);
+
+					// 합성 결과 Desc (풀 해상도)
+					const FRDGTextureDesc FullDesc = FRDGTextureDesc::Create2D(
+						FullExtent, PF_FloatRGBA, FClearValueBinding::Black,
 						TexCreate_RenderTargetable | TexCreate_ShaderResource);
 
 					// 이 뷰의 히스토리 슬롯 (없으면 생성)
@@ -291,16 +349,19 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					FRHISamplerState* BilinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
 					// ==========================================
-					// Pass 1: 레이 마칭 (1spp 노이즈 L + 패킹된 노멀)
+					// Pass 1: 레이 마칭 (1spp 노이즈 L + 대표 픽셀의 패킹된 노멀/깊이)
 					// ==========================================
 					FRDGTextureRef NoisyDiffuse = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_NoisyDiffuse"));
 					FRDGTextureRef PackedNormal = GraphBuilder.CreateTexture(NormalDesc, TEXT("CustomSSGI_PackedNormal"));
+					FRDGTextureRef HalfDepth = GraphBuilder.CreateTexture(DepthDesc, TEXT("CustomSSGI_HalfDepth"));
 					{
 						FCustomSSGIShaderPS::FParameters* Params = GraphBuilder.AllocParameters<FCustomSSGIShaderPS::FParameters>();
 						Params->RenderTargets[0] = FRenderTargetBinding(NoisyDiffuse, ERenderTargetLoadAction::ENoAction);
 						Params->RenderTargets[1] = FRenderTargetBinding(PackedNormal, ERenderTargetLoadAction::ENoAction);
+						Params->RenderTargets[2] = FRenderTargetBinding(HalfDepth, ERenderTargetLoadAction::ENoAction);
 						Params->View = View.ViewUniformBuffer;
 						Params->SceneTextures = SceneTextureParams;
+						Params->Resolution = ResolutionParams;
 						Params->MySceneColor = SceneColor.Texture;
 						Params->MySceneColorSampler = BilinearClampSampler;
 						Params->MaxRayLength = FMath::Max(CVarCustomSSGIMaxRayLength.GetValueOnRenderThread(), 1.0f);
@@ -308,7 +369,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 
 						TShaderMapRef<FCustomSSGIShaderPS> PixelShader(ShaderMap);
 						FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap,
-							RDG_EVENT_NAME("CustomSSGI_RayMarch"), PixelShader, Params, ViewRect);
+							RDG_EVENT_NAME("CustomSSGI_RayMarch"), PixelShader, Params, HalfViewRect);
 					}
 
 					// ==========================================
@@ -322,6 +383,8 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						Params->RenderTargets[1] = FRenderTargetBinding(CurrentMeta, ERenderTargetLoadAction::ENoAction);
 						Params->View = View.ViewUniformBuffer;
 						Params->SceneTextures = SceneTextureParams;
+						Params->Resolution = ResolutionParams;
+						Params->HalfDepthTexture = HalfDepth;
 						Params->NoisyDiffuseTexture = NoisyDiffuse;
 						Params->HistoryDiffuseTexture = HistoryDiffuse;
 						Params->HistoryMetaTexture = HistoryMeta;
@@ -332,7 +395,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 
 						TShaderMapRef<FCustomSSGITemporalPS> PixelShader(ShaderMap);
 						FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap,
-							RDG_EVENT_NAME("CustomSSGI_Temporal"), PixelShader, Params, ViewRect);
+							RDG_EVENT_NAME("CustomSSGI_Temporal"), PixelShader, Params, HalfViewRect);
 					}
 
 					// ==========================================
@@ -344,13 +407,15 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						Params->RenderTargets[0] = FRenderTargetBinding(VarianceOut, ERenderTargetLoadAction::ENoAction);
 						Params->View = View.ViewUniformBuffer;
 						Params->SceneTextures = SceneTextureParams;
+						Params->Resolution = ResolutionParams;
+						Params->HalfDepthTexture = HalfDepth;
 						Params->IntegratedTexture = Integrated;
 						Params->CurrentMetaTexture = CurrentMeta;
 						Params->PackedNormalTexture = PackedNormal;
 
 						TShaderMapRef<FCustomSSGIVariancePS> PixelShader(ShaderMap);
 						FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap,
-							RDG_EVENT_NAME("CustomSSGI_Variance"), PixelShader, Params, ViewRect);
+							RDG_EVENT_NAME("CustomSSGI_Variance"), PixelShader, Params, HalfViewRect);
 					}
 
 					// ==========================================
@@ -371,6 +436,8 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						Params->RenderTargets[0] = FRenderTargetBinding(AtrousOut, ERenderTargetLoadAction::ENoAction);
 						Params->View = View.ViewUniformBuffer;
 						Params->SceneTextures = SceneTextureParams;
+						Params->Resolution = ResolutionParams;
+						Params->HalfDepthTexture = HalfDepth;
 						Params->AtrousInputTexture = Filtered;
 						Params->PackedNormalTexture = PackedNormal;
 						Params->AtrousStepSize = 1 << Iteration;
@@ -378,7 +445,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 
 						TShaderMapRef<FCustomSSGIAtrousPS> PixelShader(ShaderMap);
 						FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap,
-							RDG_EVENT_NAME("CustomSSGI_Atrous(Step %d)", 1 << Iteration), PixelShader, Params, ViewRect);
+							RDG_EVENT_NAME("CustomSSGI_Atrous(Step %d)", 1 << Iteration), PixelShader, Params, HalfViewRect);
 
 						if (Iteration == 0)
 						{
@@ -388,9 +455,9 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					}
 
 					// ==========================================
-					// Pass 5: 합성 (알베도 재변조) + 디버그 뷰
+					// Pass 5: 합성 (joint bilateral 업샘플 + 알베도 재변조) + 디버그 뷰, 풀 해상도
 					// ==========================================
-					FRDGTextureRef FinalTexture = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_Final"));
+					FRDGTextureRef FinalTexture = GraphBuilder.CreateTexture(FullDesc, TEXT("CustomSSGI_Final"));
 					{
 						FCustomSSGICompositePS::FParameters* Params = GraphBuilder.AllocParameters<FCustomSSGICompositePS::FParameters>();
 						Params->RenderTargets[0] = FRenderTargetBinding(FinalTexture, ERenderTargetLoadAction::ENoAction);
@@ -398,7 +465,10 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						Params->SceneTextures = SceneTextureParams;
 						Params->MySceneColor = SceneColor.Texture;
 						Params->MySceneColorSampler = BilinearClampSampler;
+						Params->Resolution = ResolutionParams;
 						Params->FilteredTexture = Filtered;
+						Params->HalfDepthTexture = HalfDepth;
+						Params->PackedNormalTexture = PackedNormal;
 						Params->NoisyDiffuseTexture = NoisyDiffuse;
 						Params->CurrentMetaTexture = CurrentMeta;
 						Params->HistoryMetaTexture = HistoryMeta;

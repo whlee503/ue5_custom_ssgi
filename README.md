@@ -112,10 +112,10 @@ SceneViewExtension registration
     ↓
 SubscribeToPostProcessingPass(BeforeDOF)
     ↓
-Pass 1: CustomSSGI_RayMarch
-    - read scene textures
-    - trace one cosine-weighted ray per pixel (diffuse only)
-    - output incoming radiance without albedo (demodulated)
+Pass 1: CustomSSGI_RayMarch (half resolution)
+    - pick one representative pixel per 2x2 quad (checkerboard nearest/farthest depth)
+    - trace one cosine-weighted ray against the full-resolution depth buffer (diffuse only)
+    - output incoming radiance without albedo (demodulated), packed normal, view depth
     ↓
 Pass 2: CustomSSGI_Temporal
     - reproject history, depth-based rejection
@@ -127,8 +127,11 @@ Pass 3: CustomSSGI_Variance
 Pass 4: CustomSSGI_Atrous (x5, step 1, 2, 4, 8, 16)
     - variance-guided edge-aware wavelet filter
     ↓
-Pass 5: CustomSSGI_Composite
-    - re-modulate by diffuse albedo, add to scene color, debug views
+    (passes 2-4 run at half resolution)
+    ↓
+Pass 5: CustomSSGI_Composite (full resolution)
+    - joint bilateral upsample (bilinear x normal/plane weights)
+    - re-modulate by full-resolution diffuse albedo, add to scene color, debug views
     ↓
 QueueTextureExtraction
     - save first a-trous output (colour history) and moments/history length/depth for next frame
@@ -211,6 +214,14 @@ The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Varia
 - **Packed normals** (R10G10B10A2, sky flag in alpha) so filter taps no longer decode the full G-Buffer. Full-precision depth is read from the depth buffer.
 - The old variance clipping (`Temporal.ClampGamma`, effectively off at its default 99) was removed with the blur it depended on.
 
+### Half-resolution pipeline
+
+The SVGF filter fixed the mosaic but doubled the cost (0.64 ms → 1.34 ms, à-trous alone 0.72 ms). Trace, temporal accumulation, variance and à-trous now run at half resolution (1/4 of the pixels), and the composite upsamples the filtered lighting.
+- **Checkerboard depth downsample:** each half-res pixel represents one 2x2 quad, alternating between the nearest and farthest depth. Always taking the nearest would erase the background between thin features, leaving those background pixels without a same-surface sample to upsample from; alternating keeps both sides of an edge inside every 2x2 upsample footprint.
+- **Joint bilateral upsample:** bilinear weights multiplied by the same normal/plane edge-stopping weights as the à-trous filter; if all four taps belong to another surface, the most similar tap is used.
+- **Why the loss is small:** lighting is demodulated, so only the smooth incident lighting is low-resolution. Albedo and texture detail are multiplied back at full resolution. The ray itself still marches the full-resolution depth buffer.
+- **Result** (ProfileGPU, render resolution 1400x788): 1.34 ms → **0.41 ms**. Mean absolute difference from the full-resolution image is about 1/255. The visible cost is a few more red speckles on the statue: fireflies from the bright red wall that fewer same-surface neighbours average out. `r.CustomSSGI.HalfRes 0` restores full resolution for comparison.
+
 ### Runtime tuning (console variables)
 
 | CVar | Default | Description |
@@ -222,6 +233,7 @@ The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Varia
 | `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
 | `r.CustomSSGI.Atrous.Iterations` | 5 | À-trous iterations (step 1, 2, 4, ...); 5 covers 65x65 px. `0` = temporal accumulation only. |
 | `r.CustomSSGI.Atrous.PhiLuminance` | 4 | Luminance edge-stopping strength in standard deviations. |
+| `r.CustomSSGI.HalfRes` | 1 | Trace and denoise at half resolution with a joint bilateral upsample; `0` = full resolution (for A/B). |
 | `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: denoised GI only, 3: history length, 4: history rejection mask, 5: ray hit mask, 6: lighting before albedo modulation, 7: relative std-dev fed to the à-trous filter. |
 
 ### Code quality

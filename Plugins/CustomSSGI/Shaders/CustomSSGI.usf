@@ -16,6 +16,15 @@ float HistoryPreExposureCorrection; // 현재 PreExposure / 히스토리 기록 
 int AtrousStepSize;         // 이번 à-trous 반복의 탭 간격 (1, 2, 4, 8, 16 ...)
 float PhiLuminance;         // r.CustomSSGI.Atrous.PhiLuminance (휘도 엣지 정지 강도)
 
+// 트레이스/디노이즈 해상도 (r.CustomSSGI.HalfRes)
+// 이 파일의 "Half" 텍스처/좌표는 트레이스 해상도를 뜻한다. DownsampleFactor가 1이면 풀 해상도와 같다.
+int DownsampleFactor;        // 2: 하프 해상도 (기본), 1: 풀 해상도
+int2 HalfViewRectMin;        // 하프 해상도 뷰 사각형 (양끝 포함)
+int2 HalfViewRectMax;
+float2 FullToHalfUV;         // 풀 해상도 버퍼 UV -> 하프 해상도 버퍼 UV 배율
+float4 HalfBilinearUVMinMax; // 하프 해상도 버퍼에서 바이리니어 샘플이 뷰 밖을 읽지 않는 UV 경계
+Texture2D<float> HalfDepthTexture; // 하프 해상도 픽셀이 대표하는 표면의 뷰 깊이 (cm, MainPS 출력 2)
+
 // 이 깊이(cm)를 넘으면 스카이로 본다
 #define SKY_DEPTH 100000.0f
 // FP16 텍스처에 저장할 수 있는 깊이 상한 (FP16 최대값 65504 미만)
@@ -74,21 +83,80 @@ float3 GetDiffuseAlbedo(FGBufferData GBuffer, float3 TranslatedWorldPos)
 }
 
 // ==========================================
+// 해상도 헬퍼
+// ==========================================
+
+// 풀 해상도 뷰 사각형(실제 렌더 영역)의 픽셀 경계 (양끝 포함)
+void GetViewRectPixels(out int2 RectMin, out int2 RectMax)
+{
+    float4 ValidUVRect = View.BufferBilinearUVMinMax; // 반 텍셀 안쪽으로 들어온 UV 경계
+    RectMin = int2(ValidUVRect.xy * View.BufferSizeAndInvSize.xy);
+    RectMax = int2(ValidUVRect.zw * View.BufferSizeAndInvSize.xy);
+}
+
+// 하프 해상도 픽셀의 중심을 풀 해상도 SvPosition으로 (2x2 쿼드의 중심)
+float2 HalfPixelToFullSvPos(int2 HalfPixel)
+{
+    return (HalfPixel + 0.5f) * DownsampleFactor;
+}
+
+// 하프 해상도 픽셀이 대표하는 표면의 Translated World 위치
+// 위치는 쿼드 중심, 깊이는 MainPS가 고른 대표 픽셀의 깊이다.
+// 대표 픽셀이 쿼드 중심에서 벗어난 만큼(최대 0.7 풀 해상도 픽셀) 가로 오차가 있지만
+// 엣지 정지 가중치에는 영향이 없을 만큼 작다.
+float3 GetHalfPixelTranslatedWorld(int2 HalfPixel)
+{
+    float SceneDepth = HalfDepthTexture.Load(int3(HalfPixel, 0));
+    return SvPositionToTranslatedWorld(float4(HalfPixelToFullSvPos(HalfPixel), ConvertToDeviceZ(SceneDepth), 1.0f)).xyz;
+}
+
+// ==========================================
 // 첫 번째 패스: 레이 마칭 (MainPS) - 디퓨즈 전용
 // ==========================================
 // 반사(스펙큘러)는 UE의 SSR/리플렉션이 맡고, 이 패스는 모든 레이를 디퓨즈 GI에 쓴다.
+// 하프 해상도로 돈다: 픽셀 하나가 풀 해상도 2x2 쿼드를 대표한다 (r.CustomSSGI.HalfRes=0이면 1x1).
+// 레이 마칭 자체는 풀 해상도 깊이/씬 컬러를 읽으므로 히트 판정 정밀도는 그대로고, 레이 수만 1/4이 된다.
 // 출력 0: RGB = 들어오는 빛 L (알베도 미포함), A = 히트 플래그 (디버그 뷰용)
 // 출력 1: 패킹된 월드 노멀 (RGB = N*0.5+0.5, A = 1: 표면 / 0: 스카이, R10G10B10A2)
 //         필터 패스들이 탭마다 G-Buffer 전체를 디코딩하지 않고 노멀만 4바이트로 읽게 한다.
+// 출력 2: 대표 픽셀의 뷰 깊이 (cm). 이후 하프 해상도 패스들과 업샘플이 위치 복원에 쓴다.
 void MainPS(
     in float4 SvPosition : SV_Position,
     out float4 OutDiffuse : SV_Target0,
-    out float4 OutPackedNormal : SV_Target1)
+    out float4 OutPackedNormal : SV_Target1,
+    out float OutDepth : SV_Target2)
 {
-    // 화면 해상도에 완벽하게 맞는 UV 추출
-    float2 UV = SvPosition.xy * View.BufferSizeAndInvSize.zw;
-    float DeviceZ = LookupDeviceZ(UV);
+    int2 HalfPixel = int2(SvPosition.xy);
+
+    // 대표 픽셀 선택 (체커보드 min/max 다운샘플):
+    // 체커보드 칸마다 번갈아 쿼드 안에서 가장 가까운 / 가장 먼 깊이의 픽셀을 고른다.
+    // 항상 가까운 쪽만 고르면 얇은 물체(조각상 손가락 등) 뒤의 배경이 하프 해상도에서 사라져서,
+    // 업샘플할 때 그 배경 픽셀이 같은 표면의 샘플을 못 찾고 앞쪽 물체의 GI가 번진다.
+    // 번갈아 고르면 엣지 양쪽 표면이 업샘플의 2x2 탭 안에 함께 들어온다.
+    bool bPickClosest = ((HalfPixel.x + HalfPixel.y) & 1) == 0;
+    int2 RectMin, RectMax;
+    GetViewRectPixels(RectMin, RectMax);
+
+    int2 BestPixel = clamp(HalfPixel * DownsampleFactor, RectMin, RectMax);
+    float BestDeviceZ = LookupDeviceZ((BestPixel + 0.5f) * View.BufferSizeAndInvSize.zw);
+    for (int sy = 0; sy < DownsampleFactor; ++sy)
+    {
+        for (int sx = 0; sx < DownsampleFactor; ++sx)
+        {
+            int2 Candidate = clamp(HalfPixel * DownsampleFactor + int2(sx, sy), RectMin, RectMax);
+            float CandidateZ = LookupDeviceZ((Candidate + 0.5f) * View.BufferSizeAndInvSize.zw);
+            // 리버스 Z: DeviceZ가 클수록 카메라에 가깝다
+            if (bPickClosest ? (CandidateZ > BestDeviceZ) : (CandidateZ < BestDeviceZ))
+            {
+                BestDeviceZ = CandidateZ;
+                BestPixel = Candidate;
+            }
+        }
+    }
+
+    float DeviceZ = BestDeviceZ;
     float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+    OutDepth = SceneDepth;
 
     // 스카이: 트레이스하지 않고 노멀 0으로 표시 (필터 패스들이 이 표시로 스카이 탭을 건너뜀)
     if (SceneDepth > SKY_DEPTH)
@@ -98,11 +166,11 @@ void MainPS(
         return;
     }
 
-    // 엔진 공식 내장 함수로 GPS 복원
-    // 카메라가 중심(0,0,0)인 'Translated World Space' 좌표를 반환
-    float3 TranslatedWorldPos = SvPositionToTranslatedWorld(float4(SvPosition.xy, DeviceZ, 1.0f)).xyz;
-    // 엔진 공식 함수! G-Buffer, 픽셀의 머티리얼 정보
-    FScreenSpaceData ScreenSpaceData = GetScreenSpaceData(UV, false);
+    // 카메라가 중심(0,0,0)인 'Translated World Space' 위치.
+    // 쿼드 중심 + 대표 깊이: 필터 패스들의 GetHalfPixelTranslatedWorld와 같은 규칙이다.
+    float3 TranslatedWorldPos = SvPositionToTranslatedWorld(float4(HalfPixelToFullSvPos(HalfPixel), DeviceZ, 1.0f)).xyz;
+    // 노멀은 대표 픽셀의 G-Buffer에서 읽는다
+    FScreenSpaceData ScreenSpaceData = GetScreenSpaceData((BestPixel + 0.5f) * View.BufferSizeAndInvSize.zw, false);
     // '월드 노멀(표면이 바라보는 방향)' 데이터
     FGBufferData GBuffer = ScreenSpaceData.GBuffer;
 
@@ -319,14 +387,6 @@ SamplerState CommonSampler;
 // 공통 헬퍼
 // ==========================================
 
-// 실제 렌더 영역(뷰 사각형)의 픽셀 경계 (양끝 포함)
-void GetViewRectPixels(out int2 RectMin, out int2 RectMax)
-{
-    float4 ValidUVRect = View.BufferBilinearUVMinMax; // 반 텍셀 안쪽으로 들어온 UV 경계
-    RectMin = int2(ValidUVRect.xy * View.BufferSizeAndInvSize.xy);
-    RectMax = int2(ValidUVRect.zw * View.BufferSizeAndInvSize.xy);
-}
-
 bool IsSurface(float4 PackedNormal)
 {
     return PackedNormal.a > 0.5f;
@@ -337,7 +397,7 @@ float3 UnpackNormal(float4 PackedNormal)
     return normalize(PackedNormal.rgb * 2.0f - 1.0f);
 }
 
-// 픽셀 중심의 Translated World 위치 (깊이 버퍼는 32비트 원본을 읽는다)
+// 풀 해상도 픽셀 중심의 Translated World 위치 (합성 패스용, 깊이 버퍼는 32비트 원본을 읽는다)
 float3 GetPixelTranslatedWorld(int2 Pixel)
 {
     float2 UV = (Pixel + 0.5f) * View.BufferSizeAndInvSize.zw;
@@ -364,18 +424,19 @@ float GeometryWeight(float3 CenterNormal, float3 CenterPos, float3 SampleNormal,
 // TemporalPS와 디버그 뷰 4(CompositePS)가 같은 판정을 쓰도록 함수로 둔다.
 struct FHistoryLookup
 {
-    float2 PastUV;
+    float2 PastUV;       // 이전 프레임 풀 해상도 버퍼 UV
+    float2 HistoryUV;    // 같은 위치의 하프 해상도 히스토리 버퍼 UV
     bool bPastUVValid;   // 이전 화면 안 + 이전 카메라 앞
     bool bDepthValid;    // 그 텍셀을 기록한 표면이 이 표면과 같은가
     float4 Meta;         // 이전 프레임 메타 (재투영 위치에서 샘플)
 };
 
-FHistoryLookup LookupHistory(float2 UV, float SceneDepth)
+// UV: 풀 해상도 버퍼 UV, DeviceZ/SceneDepth: 그 위치 표면의 깊이
+FHistoryLookup LookupHistory(float2 UV, float DeviceZ, float SceneDepth)
 {
     FHistoryLookup Result;
 
     // 재투영: 카메라 움직임만 보정 (움직이는 오브젝트의 모션 벡터는 아직 미사용)
-    float DeviceZ = LookupDeviceZ(UV);
     float2 ScreenPos = (UV - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
     float4 PrevClipPos = mul(float4(ScreenPos, DeviceZ, 1.0f), View.ClipToPrevClip);
     float2 PrevScreenPos = PrevClipPos.xy / PrevClipPos.w;
@@ -385,7 +446,9 @@ FHistoryLookup LookupHistory(float2 UV, float SceneDepth)
     Result.bPastUVValid = PrevClipPos.w > 0.0f
         && all(Result.PastUV >= ValidUVRect.xy) && all(Result.PastUV <= ValidUVRect.zw);
 
-    Result.Meta = HistoryMetaTexture.SampleLevel(CommonSampler, Result.PastUV, 0);
+    // 히스토리는 하프 해상도라 UV를 환산하고, 바이리니어가 뷰 밖 텍셀을 섞지 않게 경계를 막는다
+    Result.HistoryUV = clamp(Result.PastUV * FullToHalfUV, HalfBilinearUVMinMax.xy, HalfBilinearUVMinMax.zw);
+    Result.Meta = HistoryMetaTexture.SampleLevel(CommonSampler, Result.HistoryUV, 0);
 
     // 디스오클루전 검사: ClipPos를 w=1로 넣었으므로 PrevClipPos.w는 '이전/현재 뷰 깊이 비율'이다.
     // 이 표면이 이전 카메라에서 가졌어야 할 깊이와 히스토리에 기록된 깊이가 10% 넘게 다르면
@@ -406,9 +469,9 @@ void TemporalPS(
     out float4 OutIntegrated : SV_Target0,
     out float4 OutMeta : SV_Target1)
 {
-    float2 UV = SvPosition.xy * View.BufferSizeAndInvSize.zw;
     int2 Pixel = int2(SvPosition.xy);
-    float SceneDepth = CalcSceneDepth(UV);
+    float SceneDepth = HalfDepthTexture.Load(int3(Pixel, 0));
+    float2 UV = HalfPixelToFullSvPos(Pixel) * View.BufferSizeAndInvSize.zw;
 
     if (SceneDepth > SKY_DEPTH)
     {
@@ -420,14 +483,14 @@ void TemporalPS(
     float3 CurrentL = NoisyDiffuseTexture.Load(int3(Pixel, 0)).rgb;
     float CurrentLum = Luminance(CurrentL);
 
-    FHistoryLookup History = LookupHistory(UV, SceneDepth);
+    FHistoryLookup History = LookupHistory(UV, ConvertToDeviceZ(SceneDepth), SceneDepth);
     bool bHistoryValid = History.bPastUVValid && History.bDepthValid;
 
     // 씬 컬러는 View.PreExposure가 곱해진 값이라 히스토리도 기록 당시 노출 단위로 저장되어 있다.
     // 현재 단위로 환산해야 자동 노출이 바뀔 때 긴 누적이 옛 밝기를 끌고 오지 않는다.
     // (UE SSGI의 PrevSceneColorPreExposureCorrection과 같은 처리. 2차 모멘트는 제곱으로 환산)
     float Corr = HistoryPreExposureCorrection;
-    float3 HistoryL = HistoryDiffuseTexture.SampleLevel(CommonSampler, History.PastUV, 0).rgb * Corr;
+    float3 HistoryL = HistoryDiffuseTexture.SampleLevel(CommonSampler, History.HistoryUV, 0).rgb * Corr;
     float2 HistoryMoments = History.Meta.xy * float2(Corr, Corr * Corr);
 
     // 히스토리 길이 N: 현재 프레임을 포함해 누적된 프레임 수. 거부되면 1부터 다시 센다.
@@ -488,10 +551,10 @@ void VariancePS(
     }
 
     float3 CenterNormal = UnpackNormal(CenterPacked);
-    float3 CenterPos = GetPixelTranslatedWorld(Pixel);
+    float3 CenterPos = GetHalfPixelTranslatedWorld(Pixel);
 
-    int2 RectMin, RectMax;
-    GetViewRectPixels(RectMin, RectMax);
+    int2 RectMin = HalfViewRectMin;
+    int2 RectMax = HalfViewRectMax;
 
     float3 SumL = float3(0.0f, 0.0f, 0.0f);
     float2 SumMoments = float2(0.0f, 0.0f);
@@ -509,7 +572,7 @@ void VariancePS(
             if (!IsSurface(TapPacked))
                 continue;
 
-            float Weight = GeometryWeight(CenterNormal, CenterPos, UnpackNormal(TapPacked), GetPixelTranslatedWorld(Tap));
+            float Weight = GeometryWeight(CenterNormal, CenterPos, UnpackNormal(TapPacked), GetHalfPixelTranslatedWorld(Tap));
 
             SumL += IntegratedTexture.Load(int3(Tap, 0)).rgb * Weight;
             SumMoments += CurrentMetaTexture.Load(int3(Tap, 0)).xy * Weight;
@@ -550,11 +613,11 @@ void AtrousPS(
     }
 
     float3 CenterNormal = UnpackNormal(CenterPacked);
-    float3 CenterPos = GetPixelTranslatedWorld(Pixel);
+    float3 CenterPos = GetHalfPixelTranslatedWorld(Pixel);
     float CenterLum = Luminance(Center.rgb);
 
-    int2 RectMin, RectMax;
-    GetViewRectPixels(RectMin, RectMax);
+    int2 RectMin = HalfViewRectMin;
+    int2 RectMax = HalfViewRectMax;
 
     // 휘도 항에 쓸 분산은 3x3 가우시안으로 한 번 평활화한다.
     // (분산 추정 자체도 노이즈라서, 그대로 쓰면 엣지 정지가 픽셀마다 들쭉날쭉해진다)
@@ -599,7 +662,7 @@ void AtrousPS(
 
             float4 Sample = AtrousInputTexture.Load(int3(Tap, 0));
 
-            float GeoWeight = GeometryWeight(CenterNormal, CenterPos, UnpackNormal(TapPacked), GetPixelTranslatedWorld(Tap));
+            float GeoWeight = GeometryWeight(CenterNormal, CenterPos, UnpackNormal(TapPacked), GetHalfPixelTranslatedWorld(Tap));
             float LumWeight = exp(-abs(CenterLum - Luminance(Sample.rgb)) / LumSigma);
             float Weight = Kernel[abs(x)] * Kernel[abs(y)] * GeoWeight * LumWeight;
 
@@ -615,7 +678,52 @@ void AtrousPS(
 // ==========================================
 // 다섯 번째 패스: 합성 (CompositePS)
 // ==========================================
-// 필터링된 L에 디퓨즈 알베도를 곱해(재변조) 씬 컬러에 더한다.
+
+// Joint bilateral 업샘플: 하프 해상도 L을 풀 해상도 픽셀로 가져온다.
+// 바이리니어 2x2 탭에 à-trous와 같은 기하 가중치(노멀 + 평면 기울기)를 곱해서
+// 다른 표면(엣지 건너편)의 샘플은 빼고 같은 표면의 샘플끼리만 보간한다.
+// 4탭이 모두 다른 표면이면(체커보드 다운샘플에서도 드물게 생김) 가장 비슷한 탭을 그대로 쓴다.
+// 알베도는 풀 해상도로 곱하므로 텍스처 디테일은 해상도 손실이 없다.
+float3 UpsampleLighting(int2 Pixel, float3 Normal, float3 TranslatedWorldPos)
+{
+    // 하프 해상도 텍셀 중심이 정수가 되는 좌표계에서의 위치
+    float2 HalfCoord = (Pixel + 0.5f) / DownsampleFactor - 0.5f;
+    int2 Base = int2(floor(HalfCoord));
+    float2 Frac = HalfCoord - Base;
+
+    float3 SumL = float3(0.0f, 0.0f, 0.0f);
+    float SumWeight = 0.0f;
+    float3 BestL = float3(0.0f, 0.0f, 0.0f);
+    float BestGeoWeight = -1.0f;
+
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        int2 Offset = int2(i & 1, i >> 1);
+        int2 Tap = clamp(Base + Offset, HalfViewRectMin, HalfViewRectMax);
+
+        float4 TapPacked = PackedNormalTexture.Load(int3(Tap, 0));
+        if (!IsSurface(TapPacked))
+            continue;
+
+        float3 TapL = FilteredTexture.Load(int3(Tap, 0)).rgb;
+        float GeoWeight = GeometryWeight(Normal, TranslatedWorldPos, UnpackNormal(TapPacked), GetHalfPixelTranslatedWorld(Tap));
+        float BilinearWeight = (Offset.x ? Frac.x : 1.0f - Frac.x) * (Offset.y ? Frac.y : 1.0f - Frac.y);
+
+        SumL += TapL * GeoWeight * BilinearWeight;
+        SumWeight += GeoWeight * BilinearWeight;
+
+        if (GeoWeight > BestGeoWeight)
+        {
+            BestGeoWeight = GeoWeight;
+            BestL = TapL;
+        }
+    }
+
+    return SumWeight > 1e-4f ? SumL / SumWeight : BestL;
+}
+
+// 업샘플한 L에 디퓨즈 알베도를 곱해(재변조) 씬 컬러에 더한다.
 void CompositePS(
     in float4 SvPosition : SV_Position,
     out float4 OutFinalColor : SV_Target0)
@@ -636,7 +744,7 @@ void CompositePS(
     float3 TranslatedWorldPos = GetPixelTranslatedWorld(Pixel);
     float3 DiffuseAlbedo = GetDiffuseAlbedo(GBuffer, TranslatedWorldPos);
 
-    float3 FilteredL = FilteredTexture.Load(int3(Pixel, 0)).rgb;
+    float3 FilteredL = UpsampleLighting(Pixel, GBuffer.WorldNormal, TranslatedWorldPos);
     float3 FinalGI = FilteredL * DiffuseAlbedo;
 
     OutFinalColor = float4(OriginalColor + FinalGI, 1.0f);
@@ -648,7 +756,9 @@ void CompositePS(
     if (DebugView > 0)
     {
         float3 DebugColor = float3(0.0f, 0.0f, 0.0f);
-        float4 Noisy = NoisyDiffuseTexture.Load(int3(Pixel, 0));
+        // 하프 해상도 중간 결과는 업샘플 없이 해당 텍셀을 그대로 보여준다
+        int2 HalfPixel = clamp(Pixel / DownsampleFactor, HalfViewRectMin, HalfViewRectMax);
+        float4 Noisy = NoisyDiffuseTexture.Load(int3(HalfPixel, 0));
 
         if (DebugView == 1)
         {
@@ -663,14 +773,14 @@ void CompositePS(
         else if (DebugView == 3)
         {
             // 3: 히스토리 길이 (빨강: 방금 리셋됨 → 초록: 256 프레임 이상 누적)
-            float HistoryLength = CurrentMetaTexture.Load(int3(Pixel, 0)).z;
+            float HistoryLength = CurrentMetaTexture.Load(int3(HalfPixel, 0)).z;
             float T = saturate(log2(max(HistoryLength, 1.0f)) / 8.0f);
             DebugColor = lerp(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), T);
         }
         else if (DebugView == 4)
         {
             // 4: 히스토리 거부 마스크 (빨강: 깊이 불일치, 파랑: 화면 밖/카메라 뒤, 어두운 초록: 유효)
-            FHistoryLookup History = LookupHistory(UV, SceneDepth);
+            FHistoryLookup History = LookupHistory(UV, LookupDeviceZ(UV), SceneDepth);
             DebugColor = !History.bPastUVValid ? float3(0.0f, 0.0f, 1.0f)
                        : !History.bDepthValid ? float3(1.0f, 0.0f, 0.0f)
                        : float3(0.0f, 0.15f, 0.0f);
@@ -682,13 +792,13 @@ void CompositePS(
         }
         else if (DebugView == 6)
         {
-            // 6: 알베도를 뺀 디노이즈된 조명 L (디노이저가 실제로 다루는 신호)
+            // 6: 알베도를 뺀 디노이즈된 조명 L (디노이저가 실제로 다루는 신호, 업샘플 후)
             DebugColor = FilteredL;
         }
         else if (DebugView == 7)
         {
             // 7: à-trous가 받는 상대 표준편차 (흰색일수록 노이즈로 보고 넓게 블러)
-            float4 ColorVariance = VarianceTexture.Load(int3(Pixel, 0));
+            float4 ColorVariance = VarianceTexture.Load(int3(HalfPixel, 0));
             DebugColor = saturate(sqrt(ColorVariance.a) / max(Luminance(ColorVariance.rgb), 0.001f)).xxx;
         }
 
