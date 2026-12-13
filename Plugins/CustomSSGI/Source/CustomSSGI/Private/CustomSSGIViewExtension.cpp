@@ -211,9 +211,13 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						}
 					}
 
-					// 히스토리 버퍼 가져오기 (없거나 해상도가 바뀌었으면 검은색 더미로 리셋)
+					// 카메라 컷이면 이전 샷의 히스토리는 의미가 없으므로 버린다.
+					// (깊이 검사를 우연히 통과한 픽셀에 이전 샷의 GI가 남는 것을 방지)
+					const bool bResetHistory = View.bCameraCut;
+
+					// 히스토리 버퍼 가져오기 (없거나, 해상도가 바뀌었거나, 컷이면 검은색 더미로 리셋)
 					FRDGTextureRef CurrentHistoryDiffuse = nullptr;
-					if (History->Diffuse.IsValid() && History->Diffuse->GetDesc().Extent == Desc.Extent)
+					if (!bResetHistory && History->Diffuse.IsValid() && History->Diffuse->GetDesc().Extent == Desc.Extent)
 						CurrentHistoryDiffuse = GraphBuilder.RegisterExternalTexture(History->Diffuse);
 					else
 					{
@@ -222,7 +226,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					}
 
 					FRDGTextureRef CurrentHistorySpecular = nullptr;
-					if (History->Specular.IsValid() && History->Specular->GetDesc().Extent == Desc.Extent)
+					if (!bResetHistory && History->Specular.IsValid() && History->Specular->GetDesc().Extent == Desc.Extent)
 						CurrentHistorySpecular = GraphBuilder.RegisterExternalTexture(History->Specular);
 					else
 					{
