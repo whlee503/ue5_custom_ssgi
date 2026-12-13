@@ -9,7 +9,8 @@ SamplerState MySceneColorSampler;
 // C++ CVar에서 바인딩되는 튜닝 파라미터 (r.CustomSSGI.*)
 float MaxRayLength;         // r.CustomSSGI.MaxRayLength (cm)
 int MaxSteps;               // r.CustomSSGI.MaxSteps
-float DiffuseTemporalAlpha; // r.CustomSSGI.Temporal.DiffuseAlpha
+float DiffuseTemporalAlpha; // r.CustomSSGI.Temporal.DiffuseAlpha (적응형 모드에서는 하한값)
+int AdaptiveTemporal;       // r.CustomSSGI.Temporal.Adaptive (1: 1/N 적응형 블렌드, 0: 고정 알파)
 float TemporalClampGamma;   // r.CustomSSGI.Temporal.ClampGamma (<= 0 이면 클램핑 끔)
 int DebugView;              // r.CustomSSGI.DebugView (0: 끔, 나머지는 DenoiseY_PS 하단 참고)
 
@@ -646,11 +647,14 @@ void DenoiseY_PS(
     // 기반 재투영이 필요하지만 아직 미구현 상태 (README Limitations 참고).
 
     // 과거 데이터 꺼내오기
-    // 히스토리 알파 채널에는 그 텍셀을 기록한 표면의 (당시 카메라 기준) 뷰 깊이가 들어 있다.
+    // 디퓨즈 히스토리 알파: 그 텍셀을 기록한 표면의 (당시 카메라 기준) 뷰 깊이.
+    // 스펙큘러 히스토리 알파: 그 텍셀의 누적 프레임 수(히스토리 길이).
     float4 HistoryDiffuseSample = HistoryDiffuseTexture.SampleLevel(CommonSampler, PastUV, 0);
     float3 HistoryDiffuse = HistoryDiffuseSample.rgb;
     float HistoryViewDepth = HistoryDiffuseSample.a;
-    float3 HistorySpecular = HistorySpecularTexture.SampleLevel(CommonSampler, PastUV, 0).rgb;
+    float4 HistorySpecularSample = HistorySpecularTexture.SampleLevel(CommonSampler, PastUV, 0);
+    float3 HistorySpecular = HistorySpecularSample.rgb;
+    float PrevHistoryLength = HistorySpecularSample.a;
 
     // ==========================================
     // 히스토리 유효성 검증 (Disocclusion 기각)
@@ -694,13 +698,30 @@ void DenoiseY_PS(
     // ==========================================
     // 속성에 맞춘 시간적(Temporal) 알파 분리
     // ==========================================
+    bool bHistoryValid = bPastUVValid && bHistoryDepthValid;
+
+    // 히스토리 길이 N: 현재 프레임을 포함해 이 픽셀에 누적된 프레임 수. 거부되면 1부터 다시 센다.
+    // FP16에서 정수가 정확히 표현되는 2048에서 멈춘다 (그 이상은 알파 하한이 지배).
+    float HistoryLength = bHistoryValid ? min(PrevHistoryLength + 1.0f, 2048.0f) : 1.0f;
+
     // 디퓨즈: 노이즈가 많으므로 낮은 알파로 길게 누적 (CVar로 튜닝 가능)
     float DiffuseAlpha = DiffuseTemporalAlpha;
 
     // 스펙큘러: 거울(Roughness=0)이면 1.0(과거 무시/잔상 제거), 거칠면 0.05(과거 중시)
     float SpecularAlpha = lerp(1.0f, .05f, saturate(CenterRoughness * 16.0f));
 
-    if (!bPastUVValid || !bHistoryDepthValid)
+    if (AdaptiveTemporal != 0)
+    {
+        // 적응형 블렌드: 알파 = max(1/N, 하한).
+        // 고정 알파만 쓰면 히스토리가 막 리셋된 픽셀(시작 직후, 디스오클루전, 화면 가장자리)이
+        // 첫 프레임의 1spp 노이즈를 (1-α)^n 속도로만 잊는다 (α=0.0025면 반감에 ~277프레임).
+        // 1/N은 처음 N 프레임 동안 산술 평균과 같아서, 분산이 1/N로 바로 줄어든다.
+        float InvLength = 1.0f / HistoryLength;
+        DiffuseAlpha = max(InvLength, DiffuseAlpha);
+        SpecularAlpha = max(InvLength, SpecularAlpha);
+    }
+
+    if (!bHistoryValid)
     {
         DiffuseAlpha = 1.0f;
         SpecularAlpha = 1.0f;
@@ -721,16 +742,16 @@ void DenoiseY_PS(
     {
         OutFinalColor = float4(OriginalColor, 1.0f);
         OutPureDiffuse = float4(0.0f, 0.0f, 0.0f, HistoryDepthToStore);
-        OutPureSpecular = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        OutPureSpecular = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     else
     {
         // Target 0: 이번 프레임 화면에 보여줄 완성본 (원본 + 누적 GI)
         OutFinalColor = float4(OriginalColor + AccumulatedDiffuse + AccumulatedSpecular, 1.0f);
 
-        // Target 1/2: 다음 프레임을 위해 저장할 순수 GI (디퓨즈 알파 = 뷰 깊이)
+        // Target 1/2: 다음 프레임을 위해 저장할 순수 GI (디퓨즈 알파 = 뷰 깊이, 스펙큘러 알파 = 히스토리 길이)
         OutPureDiffuse = float4(AccumulatedDiffuse, HistoryDepthToStore);
-        OutPureSpecular = float4(AccumulatedSpecular, 1.0f);
+        OutPureSpecular = float4(AccumulatedSpecular, HistoryLength);
     }
 
     // ==========================================
@@ -751,6 +772,12 @@ void DenoiseY_PS(
             {
                 // 2: 디노이즈 + 시간 누적된 GI만 (씬 컬러 제외)
                 DebugColor = AccumulatedDiffuse + AccumulatedSpecular;
+            }
+            else if (DebugView == 3)
+            {
+                // 3: 히스토리 길이 (빨강: 방금 리셋됨 → 초록: 256 프레임 이상 누적)
+                float T = saturate(log2(HistoryLength) / 8.0f);
+                DebugColor = lerp(float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), T);
             }
             else if (DebugView == 4)
             {

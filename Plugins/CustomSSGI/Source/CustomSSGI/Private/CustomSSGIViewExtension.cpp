@@ -33,8 +33,16 @@ static TAutoConsoleVariable<int32> CVarCustomSSGIMaxSteps(
 static TAutoConsoleVariable<float> CVarCustomSSGIDiffuseAlpha(
 	TEXT("r.CustomSSGI.Temporal.DiffuseAlpha"), 0.0025f,
 	TEXT("Temporal blend weight for diffuse GI (0..1). Lower accumulates longer. ")
-	TEXT("Default 0.0025 (~400 frame convergence), viable because depth-based ")
-	TEXT("history rejection keeps stale history from ghosting."),
+	TEXT("With r.CustomSSGI.Temporal.Adaptive=1 this is the floor of the adaptive 1/N weight; ")
+	TEXT("otherwise it is used as a fixed weight. Default 0.0025 (~400 frames), viable because ")
+	TEXT("depth-based history rejection keeps stale history from ghosting."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarCustomSSGIAdaptiveTemporal(
+	TEXT("r.CustomSSGI.Temporal.Adaptive"), 1,
+	TEXT("Per-pixel history length based temporal weight.\n")
+	TEXT(" 0: fixed weight (legacy) - freshly reset pixels keep first-frame noise for hundreds of frames\n")
+	TEXT(" 1: weight = max(1/N, floor), N = accumulated frames - running average until the floor is reached (default)"),
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<float> CVarCustomSSGIClampGamma(
@@ -53,6 +61,7 @@ static TAutoConsoleVariable<int32> CVarCustomSSGIDebugView(
 	TEXT(" 0: off\n")
 	TEXT(" 1: raw ray march output (1spp, before denoising)\n")
 	TEXT(" 2: denoised + accumulated GI only (no scene color)\n")
+	TEXT(" 3: history length (red: just reset -> green: 256+ frames)\n")
 	TEXT(" 4: history rejection mask (red: depth mismatch, blue: off-screen, dark green: valid)\n")
 	TEXT(" 5: ray hit mask (white: hit, black: miss)"),
 	ECVF_RenderThreadSafe);
@@ -135,6 +144,7 @@ class FCustomSSGIDenoiseYPS : public FGlobalShader
 
 		// CVar 기반 튜닝 파라미터
 		SHADER_PARAMETER(float, DiffuseTemporalAlpha)
+		SHADER_PARAMETER(int32, AdaptiveTemporal)
 		SHADER_PARAMETER(float, TemporalClampGamma)
 		SHADER_PARAMETER(int32, DebugView)
 
@@ -290,6 +300,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					PassYParams->MySceneColor = SceneColor.Texture;
 					PassYParams->MySceneColorSampler = BilinearClampSampler;
 					PassYParams->DiffuseTemporalAlpha = FMath::Clamp(CVarCustomSSGIDiffuseAlpha.GetValueOnRenderThread(), 0.0f, 1.0f);
+					PassYParams->AdaptiveTemporal = CVarCustomSSGIAdaptiveTemporal.GetValueOnRenderThread();
 					PassYParams->TemporalClampGamma = CVarCustomSSGIClampGamma.GetValueOnRenderThread();
 					PassYParams->DebugView = CVarCustomSSGIDebugView.GetValueOnRenderThread();
 
