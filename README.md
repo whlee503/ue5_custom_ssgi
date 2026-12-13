@@ -218,7 +218,7 @@ The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Varia
 | `r.CustomSSGI.Enable` | 1 | Toggle the whole pipeline. Disabling also releases history buffers. |
 | `r.CustomSSGI.MaxRayLength` | 2000 | Maximum trace distance in world units (cm). |
 | `r.CustomSSGI.MaxSteps` | 40 | Ray marching steps per pixel. |
-| `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.0025 | Diffuse temporal blend weight; lower accumulates longer. Floor of the adaptive weight when `Temporal.Adaptive` is on. |
+| `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.02 | Diffuse temporal blend weight; lower accumulates longer but reacts slower to lighting changes. Floor of the adaptive weight when `Temporal.Adaptive` is on. Was 0.0025 before the SVGF filter. |
 | `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
 | `r.CustomSSGI.Atrous.Iterations` | 5 | À-trous iterations (step 1, 2, 4, ...); 5 covers 65x65 px. `0` = temporal accumulation only. |
 | `r.CustomSSGI.Atrous.PhiLuminance` | 4 | Luminance edge-stopping strength in standard deviations. |

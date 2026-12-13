@@ -34,11 +34,12 @@ static TAutoConsoleVariable<int32> CVarCustomSSGIMaxSteps(
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<float> CVarCustomSSGIDiffuseAlpha(
-	TEXT("r.CustomSSGI.Temporal.DiffuseAlpha"), 0.0025f,
-	TEXT("Temporal blend weight for diffuse GI (0..1). Lower accumulates longer. ")
+	TEXT("r.CustomSSGI.Temporal.DiffuseAlpha"), 0.02f,
+	TEXT("Temporal blend weight for diffuse GI (0..1). Lower accumulates longer but reacts slower to lighting changes. ")
 	TEXT("With r.CustomSSGI.Temporal.Adaptive=1 this is the floor of the adaptive 1/N weight; ")
-	TEXT("otherwise it is used as a fixed weight. Default 0.0025 (~400 frames), viable because ")
-	TEXT("depth-based history rejection keeps stale history from ghosting."),
+	TEXT("otherwise it is used as a fixed weight. Default 0.02 (~50 frame window, half-life ~35 frames). ")
+	TEXT("Before the SVGF filter this had to be 0.0025 to hide 1spp noise; the variance-guided ")
+	TEXT("spatial filter now absorbs the extra noise of a shorter window."),
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<int32> CVarCustomSSGIAdaptiveTemporal(
