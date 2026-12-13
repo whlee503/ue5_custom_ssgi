@@ -105,6 +105,7 @@ void MainPS(
     float SpatialSeed1 = Hash(SvPosition.xy * 12.34f);
     float SpatialSeed2 = Hash(SvPosition.xy * 56.78f);
     float SpatialSeed3 = Hash(SvPosition.xy * 90.12f);
+    float SpatialSeed4 = Hash(SvPosition.xy * 34.56f);
     
     // 시간적 할톤 시퀀스 (Temporal Halton) - 매 프레임 빈틈없이 채우는 수열
     // Halton의 Base는 반드시 소수
@@ -112,12 +113,14 @@ void MainPS(
     float Halton2 = GetHalton(FrameCounter, 2); // X축 (CosTheta 용)
     float Halton3 = GetHalton(FrameCounter, 3); // Y축 (Phi 용)
     float Halton5 = GetHalton(FrameCounter, 5); // Z축 (Lobe 확률 룰렛 용)
+    float Halton7 = GetHalton(FrameCounter, 7); // W축 (레이 시작 지터 용)
 
     // 크랜리-패터슨 회전 결합 (Cranley-Patterson Rotation)
     // 픽셀의 고유한 공간 난수에, 매 프레임 변하는 할톤 수열을 더해서 0~1 사이로 순환
     float Rand1 = frac(SpatialSeed1 + Halton2);
     float Rand2 = frac(SpatialSeed2 + Halton3);
     float Rand3 = frac(SpatialSeed3 + Halton5); // 로브 선택용 난수
+    float Rand4 = frac(SpatialSeed4 + Halton7); // 레이 시작 지터용 난수 (방향과 독립이어야 함)
     
     
     // ==========================================
@@ -229,9 +232,11 @@ void MainPS(
     // DeviceZ(깊이) 1걸음의 크기
     float StepZ = (EndScreen.z - StartScreen.z) / (float) MaxSteps;
 
-    // 지터링 (Jittering): 픽셀마다 시작 위치를 무작위로
-    // (이미 구현해두신 QMC Rand1 난수를 활용. 0.0 ~ 1.0 사이의 값)
-    float JitterOffset = Rand1;
+    // 지터링 (Jittering): 픽셀마다 시작 위치를 무작위로 (0.0 ~ 1.0 스텝)
+    // 주의: 방향 샘플링(CosTheta)에 쓴 Rand1을 재사용하면 법선 방향 레이는 항상 지터≈0,
+    // 경사 방향 레이는 항상 ≈1스텝 늦게 출발하는 구조적 편향이 생긴다.
+    // 프레임이 지나도 평균으로 사라지지 않으므로 독립 차원(Rand4)을 쓴다.
+    float JitterOffset = Rand4;
     
     // 시작점에 Jitter를 더해서 레이마다 걷는 템포를 엇갈리게
     float2 CurrentUV = StartUV + StepUV * JitterOffset;
