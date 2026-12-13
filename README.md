@@ -178,6 +178,14 @@ After the initial implementation and optimization pass, the pipeline went throug
 - **Longer accumulation.** With rejection handling stale history, the default diffuse temporal blend weight was lowered from 0.025 to **0.0025** (~400-frame convergence), visibly reducing residual noise in the static demo scene.
 - **Reprojection validation** against the real render rect (`View.BufferBilinearUVMinMax`) instead of the 0–1 UV range, plus rejection of points behind the previous camera.
 
+### Temporal core fixes (second review round)
+
+A source-level comparison with UE's built-in SSGI ([Docs/UE_SSGI_Comparison.md](Docs/UE_SSGI_Comparison.md)) and a fresh code review ([Docs/CustomSSGI_Review.md](Docs/CustomSSGI_Review.md)) showed that accumulation, not tracing or filtering, was the main quality limit:
+- **Adaptive temporal weight.** A per-pixel history length N (stored in the specular history alpha) drives `max(1/N, floor)`. With the fixed 0.0025 weight, freshly reset pixels (startup, disocclusion, screen edges entering view) kept their first 1spp frame for ~277 frames before the error halved.
+- **Pre-exposure correction.** History is rescaled by `PreExposure / PrevPreExposure`, so auto exposure changes no longer drag old brightness through the long accumulation.
+- **Camera cut reset**, **decorrelated ray jitter** (the step offset no longer reuses the polar-angle random number) and **roughness-only raw/blurred specular selection** (glossy dielectrics were always blurred).
+- **Debug views** (`r.CustomSSGI.DebugView`) to inspect each stage.
+
 ### Runtime tuning (console variables)
 
 | CVar | Default | Description |
@@ -185,8 +193,10 @@ After the initial implementation and optimization pass, the pipeline went throug
 | `r.CustomSSGI.Enable` | 1 | Toggle the whole pipeline. Disabling also releases history buffers. |
 | `r.CustomSSGI.MaxRayLength` | 2000 | Maximum trace distance in world units (cm). |
 | `r.CustomSSGI.MaxSteps` | 40 | Ray marching steps per pixel. |
-| `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.0025 | Diffuse temporal blend weight; lower accumulates longer. |
+| `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.0025 | Diffuse temporal blend weight; lower accumulates longer. Floor of the adaptive weight when `Temporal.Adaptive` is on. |
+| `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
 | `r.CustomSSGI.Temporal.ClampGamma` | 99 | Variance clipping strength; lower is more responsive, `<= 0` disables. |
+| `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: accumulated GI only, 3: history length, 4: history rejection mask, 5: ray hit mask. |
 
 ### Code quality
 - Removed several hundred lines of dead/commented-out experiments across the shader and plugin C++.
