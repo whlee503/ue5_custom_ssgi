@@ -13,6 +13,7 @@ float DiffuseTemporalAlpha; // r.CustomSSGI.Temporal.DiffuseAlpha (적응형 모
 int AdaptiveTemporal;       // r.CustomSSGI.Temporal.Adaptive (1: 1/N 적응형 블렌드, 0: 고정 알파)
 int DebugView;              // r.CustomSSGI.DebugView (0: 끔, 나머지는 CompositePS 참고)
 float HistoryPreExposureCorrection; // 현재 PreExposure / 히스토리 기록 당시 PreExposure
+float MultiBounceWeight;    // r.CustomSSGI.MultiBounce (0: 1바운스만, 1: 히트 지점의 지난 프레임 GI를 전부 더함)
 int AtrousStepSize;         // 이번 à-trous 반복의 탭 간격 (1, 2, 4, 8, 16 ...)
 float PhiLuminance;         // r.CustomSSGI.Atrous.PhiLuminance (휘도 엣지 정지 강도)
 
@@ -66,9 +67,9 @@ float GetHalton(uint Index, uint Base)
 // 이 값은 최종 합성 때만 곱한다 (알베도 분리, demodulation).
 // 텍스처 디테일이 블러/누적을 거치지 않으므로 뭉개지지 않는다.
 // (1 - F): 반사(UE SSR/리플렉션 캡처)가 가져간 에너지는 빼서 이중 계산을 막는다.
-float3 GetDiffuseAlbedo(FGBufferData GBuffer, float3 TranslatedWorldPos)
+// V: 표면에서 관찰자 쪽 방향 (카메라, 또는 다중 바운스에서는 레이의 출발점)
+float3 GetDiffuseAlbedoForView(FGBufferData GBuffer, float3 V)
 {
-    float3 V = normalize(-TranslatedWorldPos);
     float NdotV = saturate(dot(GBuffer.WorldNormal, V));
     float Roughness = GBuffer.Roughness;
 
@@ -80,6 +81,11 @@ float3 GetDiffuseAlbedo(FGBufferData GBuffer, float3 TranslatedWorldPos)
 
     // 금속은 난반사가 없으므로 0
     return GBuffer.BaseColor * (1.0f - F) * (1.0f - GBuffer.Metallic);
+}
+
+float3 GetDiffuseAlbedo(FGBufferData GBuffer, float3 TranslatedWorldPos)
+{
+    return GetDiffuseAlbedoForView(GBuffer, normalize(-TranslatedWorldPos));
 }
 
 // ==========================================
@@ -108,6 +114,59 @@ float3 GetHalfPixelTranslatedWorld(int2 HalfPixel)
 {
     float SceneDepth = HalfDepthTexture.Load(int3(HalfPixel, 0));
     return SvPositionToTranslatedWorld(float4(HalfPixelToFullSvPos(HalfPixel), ConvertToDeviceZ(SceneDepth), 1.0f)).xyz;
+}
+
+// ==========================================
+// 파이프라인 텍스처 (SVGF 단계 설명은 아래 SVGF 섹션 참고)
+// ==========================================
+Texture2D NoisyDiffuseTexture;   // MainPS 출력 0 (RGB: 1spp L, A: 히트 플래그)
+Texture2D PackedNormalTexture;   // MainPS 출력 1
+Texture2D HistoryDiffuseTexture; // 이전 프레임 à-trous 1회차 출력 (RGB: L)
+Texture2D HistoryMetaTexture;    // 이전 프레임 메타 (X: 휘도 1차 모멘트, Y: 2차 모멘트, Z: 히스토리 길이, W: 뷰 깊이)
+Texture2D CurrentMetaTexture;    // 이번 프레임 메타 (TemporalPS 출력 1)
+Texture2D IntegratedTexture;     // TemporalPS 출력 0 (RGB: 누적 L, A: 분산)
+Texture2D AtrousInputTexture;    // à-trous 입력 (RGB: L, A: 분산)
+Texture2D VarianceTexture;       // VariancePS 출력 (디버그 뷰용)
+Texture2D FilteredTexture;       // 마지막 à-trous 출력
+SamplerState CommonSampler;
+
+// 이전 프레임 히스토리 조회 (재투영 + 유효성 검사)
+// TemporalPS, 다중 바운스(MainPS), 디버그 뷰 4(CompositePS)가 같은 판정을 쓰도록 함수로 둔다.
+struct FHistoryLookup
+{
+    float2 PastUV;       // 이전 프레임 풀 해상도 버퍼 UV
+    float2 HistoryUV;    // 같은 위치의 하프 해상도 히스토리 버퍼 UV
+    bool bPastUVValid;   // 이전 화면 안 + 이전 카메라 앞
+    bool bDepthValid;    // 그 텍셀을 기록한 표면이 이 표면과 같은가
+    float4 Meta;         // 이전 프레임 메타 (재투영 위치에서 샘플)
+};
+
+// UV: 풀 해상도 버퍼 UV, DeviceZ/SceneDepth: 그 위치 표면의 깊이
+FHistoryLookup LookupHistory(float2 UV, float DeviceZ, float SceneDepth)
+{
+    FHistoryLookup Result;
+
+    // 재투영: 카메라 움직임만 보정 (움직이는 오브젝트의 모션 벡터는 아직 미사용)
+    float2 ScreenPos = (UV - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
+    float4 PrevClipPos = mul(float4(ScreenPos, DeviceZ, 1.0f), View.ClipToPrevClip);
+    float2 PrevScreenPos = PrevClipPos.xy / PrevClipPos.w;
+    Result.PastUV = (PrevScreenPos * View.ScreenPositionScaleBias.xy) + View.ScreenPositionScaleBias.wz;
+
+    float4 ValidUVRect = View.BufferBilinearUVMinMax;
+    Result.bPastUVValid = PrevClipPos.w > 0.0f
+        && all(Result.PastUV >= ValidUVRect.xy) && all(Result.PastUV <= ValidUVRect.zw);
+
+    // 히스토리는 하프 해상도라 UV를 환산하고, 바이리니어가 뷰 밖 텍셀을 섞지 않게 경계를 막는다
+    Result.HistoryUV = clamp(Result.PastUV * FullToHalfUV, HalfBilinearUVMinMax.xy, HalfBilinearUVMinMax.zw);
+    Result.Meta = HistoryMetaTexture.SampleLevel(CommonSampler, Result.HistoryUV, 0);
+
+    // 디스오클루전 검사: ClipPos를 w=1로 넣었으므로 PrevClipPos.w는 '이전/현재 뷰 깊이 비율'이다.
+    // 이 표면이 이전 카메라에서 가졌어야 할 깊이와 히스토리에 기록된 깊이가 10% 넘게 다르면
+    // 그 텍셀은 당시 다른 표면(가리고 있던 물체)이 기록한 것이므로 버린다.
+    float PrevViewDepth = SceneDepth * PrevClipPos.w;
+    Result.bDepthValid = abs(Result.Meta.w - PrevViewDepth) < PrevViewDepth * 0.1f;
+
+    return Result;
 }
 
 // ==========================================
@@ -314,8 +373,31 @@ void MainPS(
                              / max(EndClipPos.w + RayT * (StartClipPos.w - EndClipPos.w), 0.0001f);
                 HitDistance = WorldT * TracedRayLength;
 
-                // 부딪힌 곳의 색상
+                // 부딪힌 곳의 색상 (이번 프레임 직접광 + 스카이라이트 등, 우리 GI는 아직 없음)
                 HitColor = MySceneColor.SampleLevel(MySceneColorSampler, CurrentUV, 0).rgb;
+
+                // 다중 바운스: 히트 지점이 지난 프레임에 받은 GI를 더한다.
+                // 직접광은 이번 프레임 것(지연 없음), 추가 바운스만 지난 프레임 히스토리에서 가져오는 하이브리드다.
+                // 매 프레임 히스토리를 거쳐 바운스가 하나씩 쌓이고, 바운스마다 알베도(<1)·미스·거리 감쇠가
+                // 곱해지므로 등비급수로 수렴한다 (렌더링 방정식을 프레임마다 한 번씩 반복해서 푸는 셈).
+                if (MultiBounceWeight > 0.0f)
+                {
+                    // 히트 표면(깊이 버퍼 값)을 지난 프레임으로 재투영하고, 그 텍셀을 같은 표면이 기록했는지 확인
+                    FHistoryLookup HitHistory = LookupHistory(CurrentUV, SurfaceZ, SurfaceDepth);
+                    if (HitHistory.bPastUVValid && HitHistory.bDepthValid)
+                    {
+                        // 히스토리는 알베도를 뺀 L이고 기록 당시 노출 단위다
+                        float3 HitIncomingL = HistoryDiffuseTexture.SampleLevel(CommonSampler, HitHistory.HistoryUV, 0).rgb
+                                            * HistoryPreExposureCorrection;
+
+                        // 히트 표면이 레이 출발점 쪽으로 내보내는 디퓨즈 간접광 = 알베도 x L
+                        // 알베도 상한 0.95: 피드백 루프의 바운스당 감쇠를 보장하는 안전장치
+                        FGBufferData HitGBuffer = GetScreenSpaceData(CurrentUV, false).GBuffer;
+                        float3 HitAlbedo = min(GetDiffuseAlbedoForView(HitGBuffer, -RayDir), 0.95f);
+
+                        HitColor += HitIncomingL * HitAlbedo * MultiBounceWeight;
+                    }
+                }
                 break;
             }
         }
@@ -372,17 +454,6 @@ void MainPS(
 // 평면 엣지 정지 허용 기울기: 이웃이 중심 접평면에서 벗어난 거리 / 둘 사이 거리
 #define PHI_PLANE 0.1f
 
-Texture2D NoisyDiffuseTexture;   // MainPS 출력 0 (RGB: 1spp L, A: 히트 플래그)
-Texture2D PackedNormalTexture;   // MainPS 출력 1
-Texture2D HistoryDiffuseTexture; // 이전 프레임 à-trous 1회차 출력 (RGB: L)
-Texture2D HistoryMetaTexture;    // 이전 프레임 메타 (X: 휘도 1차 모멘트, Y: 2차 모멘트, Z: 히스토리 길이, W: 뷰 깊이)
-Texture2D CurrentMetaTexture;    // 이번 프레임 메타 (TemporalPS 출력 1)
-Texture2D IntegratedTexture;     // TemporalPS 출력 0 (RGB: 누적 L, A: 분산)
-Texture2D AtrousInputTexture;    // à-trous 입력 (RGB: L, A: 분산)
-Texture2D VarianceTexture;       // VariancePS 출력 (디버그 뷰용)
-Texture2D FilteredTexture;       // 마지막 à-trous 출력
-SamplerState CommonSampler;
-
 // ==========================================
 // 공통 헬퍼
 // ==========================================
@@ -418,45 +489,6 @@ float GeometryWeight(float3 CenterNormal, float3 CenterPos, float3 SampleNormal,
     float PlaneWeight = exp(-Slope / PHI_PLANE);
 
     return NormalWeight * PlaneWeight;
-}
-
-// 이전 프레임 히스토리 조회 (재투영 + 유효성 검사)
-// TemporalPS와 디버그 뷰 4(CompositePS)가 같은 판정을 쓰도록 함수로 둔다.
-struct FHistoryLookup
-{
-    float2 PastUV;       // 이전 프레임 풀 해상도 버퍼 UV
-    float2 HistoryUV;    // 같은 위치의 하프 해상도 히스토리 버퍼 UV
-    bool bPastUVValid;   // 이전 화면 안 + 이전 카메라 앞
-    bool bDepthValid;    // 그 텍셀을 기록한 표면이 이 표면과 같은가
-    float4 Meta;         // 이전 프레임 메타 (재투영 위치에서 샘플)
-};
-
-// UV: 풀 해상도 버퍼 UV, DeviceZ/SceneDepth: 그 위치 표면의 깊이
-FHistoryLookup LookupHistory(float2 UV, float DeviceZ, float SceneDepth)
-{
-    FHistoryLookup Result;
-
-    // 재투영: 카메라 움직임만 보정 (움직이는 오브젝트의 모션 벡터는 아직 미사용)
-    float2 ScreenPos = (UV - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
-    float4 PrevClipPos = mul(float4(ScreenPos, DeviceZ, 1.0f), View.ClipToPrevClip);
-    float2 PrevScreenPos = PrevClipPos.xy / PrevClipPos.w;
-    Result.PastUV = (PrevScreenPos * View.ScreenPositionScaleBias.xy) + View.ScreenPositionScaleBias.wz;
-
-    float4 ValidUVRect = View.BufferBilinearUVMinMax;
-    Result.bPastUVValid = PrevClipPos.w > 0.0f
-        && all(Result.PastUV >= ValidUVRect.xy) && all(Result.PastUV <= ValidUVRect.zw);
-
-    // 히스토리는 하프 해상도라 UV를 환산하고, 바이리니어가 뷰 밖 텍셀을 섞지 않게 경계를 막는다
-    Result.HistoryUV = clamp(Result.PastUV * FullToHalfUV, HalfBilinearUVMinMax.xy, HalfBilinearUVMinMax.zw);
-    Result.Meta = HistoryMetaTexture.SampleLevel(CommonSampler, Result.HistoryUV, 0);
-
-    // 디스오클루전 검사: ClipPos를 w=1로 넣었으므로 PrevClipPos.w는 '이전/현재 뷰 깊이 비율'이다.
-    // 이 표면이 이전 카메라에서 가졌어야 할 깊이와 히스토리에 기록된 깊이가 10% 넘게 다르면
-    // 그 텍셀은 당시 다른 표면(가리고 있던 물체)이 기록한 것이므로 버린다.
-    float PrevViewDepth = SceneDepth * PrevClipPos.w;
-    Result.bDepthValid = abs(Result.Meta.w - PrevViewDepth) < PrevViewDepth * 0.1f;
-
-    return Result;
 }
 
 // ==========================================

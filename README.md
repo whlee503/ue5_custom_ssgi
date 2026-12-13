@@ -115,6 +115,7 @@ SubscribeToPostProcessingPass(BeforeDOF)
 Pass 1: CustomSSGI_RayMarch (half resolution)
     - pick one representative pixel per 2x2 quad (checkerboard nearest/farthest depth)
     - trace one cosine-weighted ray against the full-resolution depth buffer (diffuse only)
+    - hit radiance = current scene color + last frame's GI at the hit point x hit albedo (multi-bounce)
     - output incoming radiance without albedo (demodulated), packed normal, view depth
     ↓
 Pass 2: CustomSSGI_Temporal
@@ -222,6 +223,13 @@ The SVGF filter fixed the mosaic but doubled the cost (0.64 ms → 1.34 ms, à-t
 - **Why the loss is small:** lighting is demodulated, so only the smooth incident lighting is low-resolution. Albedo and texture detail are multiplied back at full resolution. The ray itself still marches the full-resolution depth buffer.
 - **Result** (ProfileGPU, render resolution 1400x788): 1.34 ms → **0.41 ms**. Mean absolute difference from the full-resolution image is about 1/255. The visible cost is a few more red speckles on the statue: fireflies from the bright red wall that fewer same-surface neighbours average out. `r.CustomSSGI.HalfRes 0` restores full resolution for comparison.
 
+### Multi-bounce (hybrid: current direct light + previous-frame GI)
+
+UE SSGI takes hit radiance from the *previous* frame's scene color, which already contains GI, so extra bounces come for free but direct light lags one frame. This plugin runs after lighting, so a hit reads the *current* frame's direct light and adds the GI the hit surface received last frame: the hit point is reprojected into the GI history (same depth test as temporal accumulation), and the history's demodulated lighting is multiplied by the hit albedo (capped at 0.95). One more bounce accumulates per frame through the history and the series converges because each bounce is attenuated by albedo, screen-space misses and distance fade.
+- Cost: +0.04 ms (ray march 0.15 → 0.19 ms, total 0.41 → 0.44 ms).
+- Effect in the demo box: indirect light on the floor/statue rises by roughly a third. The final image changes by about 1%, because direct spotlight dominates the walls that the floor rays hit. `r.CustomSSGI.MultiBounce 0` gives single bounce for comparison.
+- Extra bounces react to lighting changes at the temporal accumulation rate. The first bounce is unaffected.
+
 ### Runtime tuning (console variables)
 
 | CVar | Default | Description |
@@ -233,6 +241,7 @@ The SVGF filter fixed the mosaic but doubled the cost (0.64 ms → 1.34 ms, à-t
 | `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
 | `r.CustomSSGI.Atrous.Iterations` | 5 | À-trous iterations (step 1, 2, 4, ...); 5 covers 65x65 px. `0` = temporal accumulation only. |
 | `r.CustomSSGI.Atrous.PhiLuminance` | 4 | Luminance edge-stopping strength in standard deviations. |
+| `r.CustomSSGI.MultiBounce` | 1 | Weight of extra bounces taken from last frame's GI at the hit point; `0` = single bounce. |
 | `r.CustomSSGI.HalfRes` | 1 | Trace and denoise at half resolution with a joint bilateral upsample; `0` = full resolution (for A/B). |
 | `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: denoised GI only, 3: history length, 4: history rejection mask, 5: ray hit mask, 6: lighting before albedo modulation, 7: relative std-dev fed to the à-trous filter. |
 

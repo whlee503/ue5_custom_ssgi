@@ -61,6 +61,13 @@ static TAutoConsoleVariable<float> CVarCustomSSGIPhiLuminance(
 	TEXT("differences; lower keeps more detail but leaves more noise. Default 4 (SVGF paper)."),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<float> CVarCustomSSGIMultiBounce(
+	TEXT("r.CustomSSGI.MultiBounce"), 1.0f,
+	TEXT("Weight of extra bounces (0..1). At each ray hit, adds the GI that the hit surface received last frame ")
+	TEXT("(reprojected from the history, times the hit albedo) to the current frame's scene color. ")
+	TEXT("Bounces accumulate one per frame through the history. 0: single bounce. Default 1."),
+	ECVF_RenderThreadSafe);
+
 static TAutoConsoleVariable<int32> CVarCustomSSGIHalfRes(
 	TEXT("r.CustomSSGI.HalfRes"), 1,
 	TEXT("Trace and denoise resolution.\n")
@@ -109,6 +116,13 @@ class FCustomSSGIShaderPS : public FGlobalShader
 		// 현재 렌더링 중인 씬 컬러 (히트 지점 radiance 샘플링용)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, MySceneColor)
 		SHADER_PARAMETER_SAMPLER(SamplerState, MySceneColorSampler)
+
+		// 다중 바운스: 히트 지점의 지난 프레임 GI (재투영 + 깊이 검사)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryDiffuseTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryMetaTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, CommonSampler)
+		SHADER_PARAMETER(float, HistoryPreExposureCorrection)
+		SHADER_PARAMETER(float, MultiBounceWeight)
 
 		// CVar 기반 튜닝 파라미터
 		SHADER_PARAMETER(float, MaxRayLength)
@@ -366,6 +380,11 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						Params->MySceneColorSampler = BilinearClampSampler;
 						Params->MaxRayLength = FMath::Max(CVarCustomSSGIMaxRayLength.GetValueOnRenderThread(), 1.0f);
 						Params->MaxSteps = FMath::Clamp(CVarCustomSSGIMaxSteps.GetValueOnRenderThread(), 1, 256);
+						Params->HistoryDiffuseTexture = HistoryDiffuse;
+						Params->HistoryMetaTexture = HistoryMeta;
+						Params->CommonSampler = BilinearClampSampler;
+						Params->HistoryPreExposureCorrection = HistoryPreExposureCorrection;
+						Params->MultiBounceWeight = FMath::Clamp(CVarCustomSSGIMultiBounce.GetValueOnRenderThread(), 0.0f, 1.0f);
 
 						TShaderMapRef<FCustomSSGIShaderPS> PixelShader(ShaderMap);
 						FPixelShaderUtils::AddFullscreenPass(GraphBuilder, ShaderMap,
