@@ -112,21 +112,26 @@ SceneViewExtension registration
     ↓
 SubscribeToPostProcessingPass(BeforeDOF)
     ↓
-Pass 1: CustomSSGI_Pass1_RayMarch
+Pass 1: CustomSSGI_RayMarch
     - read scene textures
     - trace one cosine-weighted ray per pixel (diffuse only)
     - output incoming radiance without albedo (demodulated)
     ↓
-Pass 2: CustomSSGI_Pass2_Denoise_X
-    - horizontal denoising
+Pass 2: CustomSSGI_Temporal
+    - reproject history, depth-based rejection
+    - adaptive 1/N accumulation + luminance moments -> variance
     ↓
-Pass 3: CustomSSGI_Pass2_Denoise_Y & Temporal
-    - vertical denoising
-    - temporal accumulation with history (adaptive 1/N weight)
-    - final composition (re-modulate by diffuse albedo)
+Pass 3: CustomSSGI_Variance
+    - spatial 7x7 variance estimate while history < 4 frames
+    ↓
+Pass 4: CustomSSGI_Atrous (x5, step 1, 2, 4, 8, 16)
+    - variance-guided edge-aware wavelet filter
+    ↓
+Pass 5: CustomSSGI_Composite
+    - re-modulate by diffuse albedo, add to scene color, debug views
     ↓
 QueueTextureExtraction
-    - save lighting history (+ view depth) and history length for next frame
+    - save first a-trous output (colour history) and moments/history length/depth for next frame
 ```
 
 ---
@@ -196,6 +201,16 @@ UE's own SSGI is also diffuse-only and leaves reflections to SSR/Lumen, so the p
 - **Albedo demodulation.** The trace, blur and temporal filter work on incoming radiance only; `BaseColor * (1 - F) * (1 - Metallic)` is applied at composition. Texture detail no longer goes through the blur and accumulation, and `(1 - F)` leaves the reflected energy to UE's reflections.
 - **Project settings:** `r.DynamicGlobalIlluminationMethod=0` (no Lumen GI on top of the custom GI) and `r.ReflectionMethod=2` (SSR), matching the conditions UE SSGI is compared under.
 
+### SVGF spatial filter (replaces the separable blur)
+
+The old separable bilateral blur produced square, mosaic-like GI blotches. The Gaussian (σ = 3.45) was truncated at radius 5, where the edge weight is still 0.35, so the kernel was effectively an 11x11 box with hard edges. Each sparse 1spp hit was stamped as a square, and because the blur ran *before* temporal accumulation, freshly reset regions showed those stamps directly. Full analysis: [Docs/CustomSSGI_Review.md](Docs/CustomSSGI_Review.md), section 5.
+
+The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Variance → À-trous x5 → Composite`.
+- **Temporal first**, with luminance moments for a per-pixel variance estimate (spatial 7x7 estimate while history < 4 frames). Because colour accumulates over hundreds of frames, the sample variance is converted to the variance of the running average (`σ²·α/(2-α)`).
+- **À-trous wavelet** (5x5 B3 spline, step 1-16) with normal, scale-invariant plane-distance and variance-guided luminance edge-stopping: noisy pixels are blurred wide, converged pixels are left almost untouched.
+- **Packed normals** (R10G10B10A2, sky flag in alpha) so filter taps no longer decode the full G-Buffer. Full-precision depth is read from the depth buffer.
+- The old variance clipping (`Temporal.ClampGamma`, effectively off at its default 99) was removed with the blur it depended on.
+
 ### Runtime tuning (console variables)
 
 | CVar | Default | Description |
@@ -205,8 +220,9 @@ UE's own SSGI is also diffuse-only and leaves reflections to SSR/Lumen, so the p
 | `r.CustomSSGI.MaxSteps` | 40 | Ray marching steps per pixel. |
 | `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.0025 | Diffuse temporal blend weight; lower accumulates longer. Floor of the adaptive weight when `Temporal.Adaptive` is on. |
 | `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
-| `r.CustomSSGI.Temporal.ClampGamma` | 99 | Variance clipping strength; lower is more responsive, `<= 0` disables. |
-| `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: accumulated GI only, 3: history length, 4: history rejection mask, 5: ray hit mask, 6: lighting before albedo modulation. |
+| `r.CustomSSGI.Atrous.Iterations` | 5 | À-trous iterations (step 1, 2, 4, ...); 5 covers 65x65 px. `0` = temporal accumulation only. |
+| `r.CustomSSGI.Atrous.PhiLuminance` | 4 | Luminance edge-stopping strength in standard deviations. |
+| `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: denoised GI only, 3: history length, 4: history rejection mask, 5: ray hit mask, 6: lighting before albedo modulation, 7: relative std-dev fed to the à-trous filter. |
 
 ### Code quality
 - Removed several hundred lines of dead/commented-out experiments across the shader and plugin C++.

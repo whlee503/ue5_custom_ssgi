@@ -29,9 +29,9 @@ private:
 	// 프레임 간 시간적 누적을 위한 히스토리 버퍼 (뷰별 분리).
 	struct FViewHistory
 	{
-		// 누적된 조명 L (알베도 미포함) + 알파에 기록 당시 뷰 깊이
+		// 색 히스토리: à-trous 1회차 출력 (RGB: 조명 L, 알베도 미포함)
 		TRefCountPtr<IPooledRenderTarget> Diffuse;
-		// 히스토리 길이 (R16F, 누적 프레임 수)
+		// 메타 히스토리 (X/Y: 휘도 1/2차 모멘트, Z: 히스토리 길이, W: 기록 당시 뷰 깊이)
 		TRefCountPtr<IPooledRenderTarget> Meta;
 		uint64 LastUsedFrame = 0;
 		// 히스토리를 기록한 프레임의 View.PreExposure (0이면 아직 기록 없음)
