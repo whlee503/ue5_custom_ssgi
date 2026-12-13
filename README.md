@@ -144,7 +144,7 @@ The most important part of this project was not just making GI work, but making 
 |---|---|---:|---|
 | v1, before optimization | diffuse + specular, 3D ray march, 2D blur | 1.85 ms | Nsight |
 | v1, after optimization | 2.5D DDA, separable blur | 0.46 ms | Nsight |
-| Review rounds | diffuse only, separable blur, adaptive temporal | 0.64 ms | ProfileGPU |
+| Second iteration | diffuse only, separable blur, adaptive temporal | 0.64 ms | ProfileGPU |
 | SVGF filter | temporal + variance + à-trous x5, full resolution | 1.34 ms | ProfileGPU |
 | Half resolution | trace and filter on 1/4 of the pixels | 0.41 ms | ProfileGPU |
 | Multi-bounce | + GI history lookup at ray hits | 0.44 ms | ProfileGPU |
@@ -179,7 +179,7 @@ Result: **1.85 ms → 0.46 ms** (~75.13%).
 
 ## Follow-up Improvements
 
-After the initial implementation and optimization pass, the pipeline went through a review-driven hardening round focused on trace accuracy and temporal stability.
+After the initial implementation and optimization pass, the pipeline was hardened for trace accuracy and temporal stability.
 
 ### Trace accuracy
 - **Distance-based fade for ray hits.** GI contribution now fades with hit distance (squared falloff reaching zero exactly at the trace limit). The hit distance is computed with a **perspective-correct remap** of the screen-space march fraction using the segment's clip-space `w` endpoints — using the raw screen-space fraction would make the fade view-dependent. The fade is a screen-space confidence/variance control (an intentional bias), not a physical attenuation term.
@@ -192,9 +192,9 @@ After the initial implementation and optimization pass, the pipeline went throug
 - **Longer accumulation.** With rejection handling stale history, the default diffuse temporal blend weight was lowered from 0.025 to **0.0025** (~400-frame convergence), visibly reducing residual noise in the static demo scene. *(Replaced later by the adaptive weight below; its floor is now 0.02.)*
 - **Reprojection validation** against the real render rect (`View.BufferBilinearUVMinMax`) instead of the 0–1 UV range, plus rejection of points behind the previous camera.
 
-### Temporal core fixes (second review round)
+### Temporal core fixes (second iteration)
 
-A source-level comparison with UE's built-in SSGI (see [Design Comparison with UE5's Built-in SSGI](#design-comparison-with-ue5s-built-in-ssgi)) and a fresh code review showed that accumulation, not tracing or filtering, was the main quality limit:
+A source-level comparison with UE's built-in SSGI (see [Design Comparison with UE5's Built-in SSGI](#design-comparison-with-ue5s-built-in-ssgi)) and a pass over my own code showed that accumulation, not tracing or filtering, was the main quality limit:
 - **Adaptive temporal weight.** A per-pixel history length N (now a dedicated R16F history buffer) drives `max(1/N, floor)`. With the fixed 0.0025 weight, freshly reset pixels (startup, disocclusion, screen edges entering view) kept their first 1spp frame for ~277 frames before the error halved.
 - **Pre-exposure correction.** History is rescaled by `PreExposure / PrevPreExposure`, so auto exposure changes no longer drag old brightness through the long accumulation.
 - **Camera cut reset**, **decorrelated ray jitter** (the step offset no longer reuses the polar-angle random number) and **roughness-only raw/blurred specular selection** (glossy dielectrics were always blurred).
@@ -202,7 +202,7 @@ A source-level comparison with UE's built-in SSGI (see [Design Comparison with U
 
 ### Scope change: diffuse-only, demodulated signal
 
-The first version traced diffuse and specular with stochastic lobe selection and kept separate histories. The review found two structural problems with the specular path: on dielectrics the specular lobe was picked only ~4% of the time, so a 25x-weighted sample arrived about once every 25 frames (fireflies after accumulation), and reflections were reprojected with surface motion, which smears them when the camera moves. Fixing both is essentially a separate SSR denoiser.
+The first version traced diffuse and specular with stochastic lobe selection and kept separate histories. Analysis showed two structural problems with the specular path: on dielectrics the specular lobe was picked only ~4% of the time, so a 25x-weighted sample arrived about once every 25 frames (fireflies after accumulation), and reflections were reprojected with surface motion, which smears them when the camera moves. Fixing both is essentially a separate SSR denoiser.
 
 UE's own SSGI is also diffuse-only and leaves reflections to SSR/Lumen, so the plugin now does the same:
 - **Every ray is a cosine-weighted diffuse ray.** No ray budget is lost to the specular lobe; the specular render targets, blur and history are gone.
