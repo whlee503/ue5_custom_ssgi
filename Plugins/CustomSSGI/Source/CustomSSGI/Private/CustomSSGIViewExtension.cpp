@@ -47,6 +47,16 @@ static TAutoConsoleVariable<float> CVarCustomSSGIClampGamma(
 	TEXT("ghosting that depth-based rejection cannot detect. <= 0 disables. Default 99."),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarCustomSSGIDebugView(
+	TEXT("r.CustomSSGI.DebugView"), 0,
+	TEXT("Debug visualization of the SSGI pipeline (output only, history keeps updating).\n")
+	TEXT(" 0: off\n")
+	TEXT(" 1: raw ray march output (1spp, before denoising)\n")
+	TEXT(" 2: denoised + accumulated GI only (no scene color)\n")
+	TEXT(" 4: history rejection mask (red: depth mismatch, blue: off-screen, dark green: valid)\n")
+	TEXT(" 5: ray hit mask (white: hit, black: miss)"),
+	ECVF_RenderThreadSafe);
+
 // ================== Pass 1: 레이 마칭 (MainPS) ==================
 class FCustomSSGIShaderPS : public FGlobalShader
 {
@@ -109,7 +119,8 @@ class FCustomSSGIDenoiseYPS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, MySceneColor)
 		SHADER_PARAMETER_SAMPLER(SamplerState, MySceneColorSampler)
 
-		// Pass 1의 원시 스펙큘러 (매끈한 표면은 블러 대신 원시값 사용)
+		// Pass 1의 원시 출력 (매끈한 표면은 블러 대신 원시 스펙큘러 사용, 디버그 뷰는 디퓨즈 알파의 히트 플래그 사용)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisyDiffuseTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisySpecularTexture)
 
 		// 이전 프레임 히스토리
@@ -125,6 +136,7 @@ class FCustomSSGIDenoiseYPS : public FGlobalShader
 		// CVar 기반 튜닝 파라미터
 		SHADER_PARAMETER(float, DiffuseTemporalAlpha)
 		SHADER_PARAMETER(float, TemporalClampGamma)
+		SHADER_PARAMETER(int32, DebugView)
 
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
@@ -268,6 +280,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 
 					PassYParams->IntermediateDiffuseTexture = IntermediateDiffuse;
 					PassYParams->IntermediateSpecularTexture = IntermediateSpecular;
+					PassYParams->NoisyDiffuseTexture = NoisyDiffuse;
 					PassYParams->NoisySpecularTexture = NoisySpecular;
 
 					PassYParams->HistoryDiffuseTexture = CurrentHistoryDiffuse;
@@ -278,6 +291,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					PassYParams->MySceneColorSampler = BilinearClampSampler;
 					PassYParams->DiffuseTemporalAlpha = FMath::Clamp(CVarCustomSSGIDiffuseAlpha.GetValueOnRenderThread(), 0.0f, 1.0f);
 					PassYParams->TemporalClampGamma = CVarCustomSSGIClampGamma.GetValueOnRenderThread();
+					PassYParams->DebugView = CVarCustomSSGIDebugView.GetValueOnRenderThread();
 
 					TShaderMapRef<FCustomSSGIDenoiseYPS> PixelShaderY(GetGlobalShaderMap(View.GetFeatureLevel()));
 					FPixelShaderUtils::AddFullscreenPass(

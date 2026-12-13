@@ -11,6 +11,7 @@ float MaxRayLength;         // r.CustomSSGI.MaxRayLength (cm)
 int MaxSteps;               // r.CustomSSGI.MaxSteps
 float DiffuseTemporalAlpha; // r.CustomSSGI.Temporal.DiffuseAlpha
 float TemporalClampGamma;   // r.CustomSSGI.Temporal.ClampGamma (<= 0 이면 클램핑 끔)
+int DebugView;              // r.CustomSSGI.DebugView (0: 끔, 나머지는 DenoiseY_PS 하단 참고)
 
 // ==========================================
 // 몬테카를로 샘플링을 위한 난수 생성기 (White Noise)
@@ -338,7 +339,7 @@ void MainPS(
             // 5. 스펙큘러 레이 결괏값 도출 (SpecularWeight 사용)
             float3 FinalSpecular = HitColor * SpecularWeight * SpecularFade / max(SpecProbability, 0.001f);
 
-            // 스펙큘러에 기록, 디퓨즈는 비움
+            // 스펙큘러에 기록, 디퓨즈는 비움 (디퓨즈 알파 = 히트 플래그, 디버그 뷰용)
             OutSpecular = float4(FinalSpecular, 1.0f);
             OutDiffuse = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
@@ -355,8 +356,8 @@ void MainPS(
     }
     else
     {
-        // 빗나갔을 경우 둘 다 비움
-        OutDiffuse = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        // 빗나갔을 경우 둘 다 비움 (디퓨즈 알파 0 = 미스)
+        OutDiffuse = float4(0.0f, 0.0f, 0.0f, 0.0f);
         OutSpecular = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
 }
@@ -730,5 +731,40 @@ void DenoiseY_PS(
         // Target 1/2: 다음 프레임을 위해 저장할 순수 GI (디퓨즈 알파 = 뷰 깊이)
         OutPureDiffuse = float4(AccumulatedDiffuse, HistoryDepthToStore);
         OutPureSpecular = float4(AccumulatedSpecular, 1.0f);
+    }
+
+    // ==========================================
+    // 디버그 뷰 (r.CustomSSGI.DebugView): 화면 출력만 바꾸고 히스토리는 정상 갱신한다.
+    // 값은 이후 톤매핑/자동 노출을 거치므로 마스크는 상대적인 밝기로만 읽을 것.
+    // ==========================================
+    if (DebugView > 0)
+    {
+        float3 DebugColor = float3(0.0f, 0.0f, 0.0f);
+        if (SceneDepth <= 100000.0f)
+        {
+            if (DebugView == 1)
+            {
+                // 1: 레이 마칭 원시 출력 (1spp, 디노이즈 전)
+                DebugColor = NoisyDiffuseTexture.Load(int3(CenterPixelPos, 0)).rgb + RawSpecular;
+            }
+            else if (DebugView == 2)
+            {
+                // 2: 디노이즈 + 시간 누적된 GI만 (씬 컬러 제외)
+                DebugColor = AccumulatedDiffuse + AccumulatedSpecular;
+            }
+            else if (DebugView == 4)
+            {
+                // 4: 히스토리 거부 마스크 (빨강: 깊이 불일치, 파랑: 화면 밖/카메라 뒤, 어두운 초록: 유효)
+                DebugColor = !bPastUVValid ? float3(0.0f, 0.0f, 1.0f)
+                           : !bHistoryDepthValid ? float3(1.0f, 0.0f, 0.0f)
+                           : float3(0.0f, 0.15f, 0.0f);
+            }
+            else if (DebugView == 5)
+            {
+                // 5: 레이 히트 마스크 (흰색: 히트, 검정: 미스) - 이번 프레임 1spp
+                DebugColor = NoisyDiffuseTexture.Load(int3(CenterPixelPos, 0)).aaa;
+            }
+        }
+        OutFinalColor = float4(DebugColor, 1.0f);
     }
 }
