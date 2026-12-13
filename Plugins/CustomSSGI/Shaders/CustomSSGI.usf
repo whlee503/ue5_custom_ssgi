@@ -620,18 +620,17 @@ void DenoiseY_PS(
     }
 
 
-    // roughness/metallic 값이 반영된 블러 가중치 계산
     float CenterRoughness = CenterData.GBuffer.Roughness;
-    float CenterMetallic = CenterData.GBuffer.Metallic;
-
-    float BlurWeight = max(CenterRoughness, 1.0f - CenterMetallic);
 
     float3 CurrentDiffuse = BlurredDiffuse;
 
-    // 매끈한 표면은 블러된 스펙큘러 대신 원시(Raw) 스펙큘러를 사용 (선명한 반사 보존)
+    // 매끈한 표면은 블러된 스펙큘러 대신 원시(Raw) 스펙큘러를 사용 (선명한 반사 보존).
+    // 반사 로브의 폭은 거칠기만으로 정해진다. 예전 식 max(Roughness, 1 - Metallic)은
+    // 비금속이면 항상 1이 되어 광택 비금속(바닥 등)의 반사까지 블러했다.
+    // 금속/비금속 차이는 이미 스펙큘러 에너지(F0, 로브 선택 확률)에 반영되어 있다.
     float3 RawSpecular = NoisySpecularTexture.SampleLevel(CommonSampler, UV, 0).rgb;
 
-    float3 CurrentSpecular = lerp(RawSpecular, BlurredSpecular, saturate(BlurWeight * 3));
+    float3 CurrentSpecular = lerp(RawSpecular, BlurredSpecular, saturate(CenterRoughness * 3.0f));
     
     
     // ==========================================
