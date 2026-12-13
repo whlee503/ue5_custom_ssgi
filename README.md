@@ -194,7 +194,7 @@ After the initial implementation and optimization pass, the pipeline went throug
 
 ### Temporal core fixes (second review round)
 
-A source-level comparison with UE's built-in SSGI ([Docs/UE_SSGI_Comparison.md](Docs/UE_SSGI_Comparison.md)) and a fresh code review ([Docs/CustomSSGI_Review.md](Docs/CustomSSGI_Review.md)) showed that accumulation, not tracing or filtering, was the main quality limit:
+A source-level comparison with UE's built-in SSGI (see [Design Comparison with UE5's Built-in SSGI](#design-comparison-with-ue5s-built-in-ssgi)) and a fresh code review showed that accumulation, not tracing or filtering, was the main quality limit:
 - **Adaptive temporal weight.** A per-pixel history length N (now a dedicated R16F history buffer) drives `max(1/N, floor)`. With the fixed 0.0025 weight, freshly reset pixels (startup, disocclusion, screen edges entering view) kept their first 1spp frame for ~277 frames before the error halved.
 - **Pre-exposure correction.** History is rescaled by `PreExposure / PrevPreExposure`, so auto exposure changes no longer drag old brightness through the long accumulation.
 - **Camera cut reset**, **decorrelated ray jitter** (the step offset no longer reuses the polar-angle random number) and **roughness-only raw/blurred specular selection** (glossy dielectrics were always blurred).
@@ -211,7 +211,7 @@ UE's own SSGI is also diffuse-only and leaves reflections to SSR/Lumen, so the p
 
 ### SVGF spatial filter (replaces the separable blur)
 
-The old separable bilateral blur produced square, mosaic-like GI blotches. The Gaussian (σ = 3.45) was truncated at radius 5, where the edge weight is still 0.35, so the kernel was effectively an 11x11 box with hard edges. Each sparse 1spp hit was stamped as a square, and because the blur ran *before* temporal accumulation, freshly reset regions showed those stamps directly. Full analysis: [Docs/CustomSSGI_Review.md](Docs/CustomSSGI_Review.md), section 5.
+The old separable bilateral blur produced square, mosaic-like GI blotches. The Gaussian (σ = 3.45) was truncated at radius 5, where the edge weight is still 0.35, so the kernel was effectively an 11x11 box with hard edges. Each sparse 1spp hit was stamped as a square, and because the blur ran *before* temporal accumulation, freshly reset regions showed those stamps directly.
 
 The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Variance → À-trous x4 → Composite` (x5 until the pipeline moved to half resolution, where 5 iterations covered 130x130 screen pixels).
 - **Temporal first**, with luminance moments for a per-pixel variance estimate (spatial 7x7 estimate while history < 4 frames). Because colour accumulates over hundreds of frames, the sample variance is converted to the variance of the running average (`σ²·α/(2-α)`).
@@ -253,6 +253,27 @@ UE SSGI takes hit radiance from the *previous* frame's scene color, which alread
 - Removed several hundred lines of dead/commented-out experiments across the shader and plugin C++.
 - Fixed a GPU stat scope that measured nothing under deferred RDG execution (`SCOPED_GPU_STAT` → `RDG_GPU_STAT_SCOPE`).
 - Fixed module header encoding (CP949 → UTF-8) and delegate lifetime handling on module shutdown.
+
+---
+
+## Design Comparison with UE5's Built-in SSGI
+
+Before re-measuring, I read the UE 5.7 source of the built-in Screen Space GI (Beta) to see how it differs from this plugin.
+
+| | UE SSGI (Beta) | Custom SSGI |
+|---|---|---|
+| Where it runs | Inside deferred lighting, before direct lights (`RenderDiffuseIndirectAndAmbientOcclusion`) | Post-process callback (`BeforeDOF`), after all lighting; no engine changes |
+| Hit radiance | Previous frame's scene color, reprojected; extra bounces come through the frame feedback | This frame's scene color + last frame's GI at the hit point (hybrid multi-bounce) |
+| Trace | Fixed 8 steps (12 at Quality 4) through FurthestHZB mips that get coarser with distance, compute shader (`SSRTRayCast.ush`) | 40 linear steps through the full-resolution depth buffer, pixel shader |
+| Rays | 4 / 8 / 16 / 32 per half-resolution pixel (Quality 1-4; Epic = 16) | 1 per half-resolution pixel |
+| Ray averaging | Karis-weighted (see [below](#why-ue-ssgis-indirect-light-is-dark-and-blue)) | Plain mean |
+| Denoiser | SSD: 8-tap spatial reconstruction + short temporal history | SVGF: long temporal accumulation, variance estimate, 4 à-trous iterations |
+| Missed rays | Radiance 0; AO = 1 - hit fraction, which later occludes the skylight | Radiance 0, no fallback |
+| Ambient occlusion | Outputs its own AO and replaces SSAO | None; SSAO and DFAO still run |
+
+- **Two ways to spend a ray budget.** UE shoots many rays per pixel with a coarse, cheap trace and keeps a short history, so it reacts quickly to lighting changes. This plugin shoots one ray with a fine trace and relies on long accumulation and a stronger spatial filter, so it converges cleanly in static scenes but reacts slowly.
+- **Cost is set by depth fetches, not rays.** Per full-resolution pixel, UE at Epic quality reads about 32 depth texels (16 rays x 8 steps / 4 for half resolution), mostly from small HZB mips that stay in cache. The plugin reads up to 40 texels from the full-resolution depth buffer in random directions. This is why UE's trace is about 20x cheaper per ray in the measurements below.
+- **The insertion point decides the radiance source.** Running before direct lighting, UE can only read last frame's lighting. Running after it, the plugin reads this frame's direct light, but adds GI on top of lighting that is already composited (including the skylight). The engine has a GI plugin hook at UE's insertion point (`EDynamicGlobalIlluminationMethod::Plugin`), which would bring the opposite trade-off.
 
 ---
 
@@ -318,10 +339,20 @@ Metrics on the 8-bit sRGB images: **luma** = mean luma relative to Lumen (1.00 =
 
 Grain is listed only for the ceiling: on the floor, the walls and the statue it is dominated by real detail (soft-shadow dithering, texture, geometry) and is about the same in every mode, No GI included.
 
-- **Ceiling:** Custom is 13% brighter than Lumen with a similar neutral tone (sRGB 130, 124, 131 vs 117, 111, 107). UE SSGI is 40% darker and blue (68, 62, 104). Custom's grain (0.80) is at Lumen's level (0.88); UE SSGI goes from 2.60 to 1.37 with 4x the rays but stays grainier. SVGF with long temporal accumulation is what makes one ray per pixel smooth; the price is slower reaction to lighting changes than UE's short history.
+- **Ceiling:** Custom is 13% brighter than Lumen with a similar neutral tone (sRGB 130, 124, 131 vs 117, 111, 107). UE SSGI is 40% darker and blue (68, 62, 104); see [why](#why-ue-ssgis-indirect-light-is-dark-and-blue). Custom's grain (0.80) is at Lumen's level (0.88); UE SSGI goes from 2.60 to 1.37 with 4x the rays but stays grainier. SVGF with long temporal accumulation is what makes one ray per pixel smooth; the price is slower reaction to lighting changes than UE's short history.
 - **Floor shadow:** Custom is closest (MAE 11.7) but tinted purple by the red and blue walls (55, 37, 66 vs Lumen's neutral 54, 53, 52). UE SSGI has the right brightness but a much stronger purple tint (78, 33, 129).
 - **Statue:** Custom's weak spot. The shadow side gets only 36% of Lumen's brightness (UE SSGI 70%). The cause is not isolated yet; rays that leave the screen return nothing (no off-screen or sky fallback), which hits concave, self-occluded geometry hardest. MAE is similar in all modes because the region is dark.
 - **Direct-lit walls** change by only 1-4 levels in every mode, so the full-frame numbers are driven by the indirectly lit regions.
+
+### Why UE SSGI's indirect light is dark and blue
+
+The ceiling numbers look backwards at first: UE SSGI shoots 16x as many rays, yet it is further from Lumen. The source points to how it averages its rays, not how it traces them. This is inferred from the source and the measured colors; it was not verified by disabling the define.
+
+- `SSRTDiffuseIndirect.usf` enables `CONFIG_KARIS_WEIGHTING` whenever a pixel has more than one ray (every quality level). Each hit color is compressed as `c / (1 + luma(c))` before averaging, and the mean is expanded back with `/ (1 - luma)`.
+- Averaging in the compressed space underweights bright samples, so the result is never above the true mean. The ceiling's main light source is the spot-lit white floor, the brightest sample of all.
+- Luma weights green 0.72, red 0.21 and blue 0.07, so green and white hits are compressed hard while blue hits pass almost unchanged. UE SSGI's indirect regions are ordered B > R > G, the reverse of the luma weights: ceiling (68, 62, 104) and floor shadow (78, 33, 129), against Lumen's neutral (117, 111, 107) and (54, 53, 52).
+- With assumed (not measured) hits for a ceiling pixel (30% white floor, 25% blue wall, 20% each red and green wall, 5% misses), Karis averaging gives 51% of the true mean's brightness and raises the blue/green ratio from 1.12 to 1.61: the same direction as the measurement (0.59x brightness, blue tint).
+- It is a deliberate trade-off. With 4-16 rays and a short history, one ray hitting the bright floor would be a firefly; Karis weighting removes it at the cost of bias. This plugin keeps the unbiased mean and removes noise with accumulation and SVGF instead. Its price is the red firefly speckles on the statue, exactly the noise Karis weighting suppresses.
 
 <details>
 <summary>First version (v1) comparison, kept for history</summary>
@@ -376,8 +407,6 @@ Docs/
   GI_Mode_Comparison_v2.png
   GI_Error_Regions.png
   nsight_profile.png
-  UE_SSGI_Comparison.md
-  CustomSSGI_Review.md
 Plugins/
   CustomSSGI/
     CustomSSGI.uplugin
