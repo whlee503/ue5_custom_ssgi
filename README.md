@@ -114,18 +114,19 @@ SubscribeToPostProcessingPass(BeforeDOF)
     ↓
 Pass 1: CustomSSGI_Pass1_RayMarch
     - read scene textures
-    - compute noisy diffuse/specular GI
+    - trace one cosine-weighted ray per pixel (diffuse only)
+    - output incoming radiance without albedo (demodulated)
     ↓
 Pass 2: CustomSSGI_Pass2_Denoise_X
     - horizontal denoising
     ↓
 Pass 3: CustomSSGI_Pass2_Denoise_Y & Temporal
     - vertical denoising
-    - temporal accumulation with history
-    - final composition
+    - temporal accumulation with history (adaptive 1/N weight)
+    - final composition (re-modulate by diffuse albedo)
     ↓
 QueueTextureExtraction
-    - save diffuse/specular history for next frame
+    - save lighting history (+ view depth) and history length for next frame
 ```
 
 ---
@@ -181,10 +182,19 @@ After the initial implementation and optimization pass, the pipeline went throug
 ### Temporal core fixes (second review round)
 
 A source-level comparison with UE's built-in SSGI ([Docs/UE_SSGI_Comparison.md](Docs/UE_SSGI_Comparison.md)) and a fresh code review ([Docs/CustomSSGI_Review.md](Docs/CustomSSGI_Review.md)) showed that accumulation, not tracing or filtering, was the main quality limit:
-- **Adaptive temporal weight.** A per-pixel history length N (stored in the specular history alpha) drives `max(1/N, floor)`. With the fixed 0.0025 weight, freshly reset pixels (startup, disocclusion, screen edges entering view) kept their first 1spp frame for ~277 frames before the error halved.
+- **Adaptive temporal weight.** A per-pixel history length N (now a dedicated R16F history buffer) drives `max(1/N, floor)`. With the fixed 0.0025 weight, freshly reset pixels (startup, disocclusion, screen edges entering view) kept their first 1spp frame for ~277 frames before the error halved.
 - **Pre-exposure correction.** History is rescaled by `PreExposure / PrevPreExposure`, so auto exposure changes no longer drag old brightness through the long accumulation.
 - **Camera cut reset**, **decorrelated ray jitter** (the step offset no longer reuses the polar-angle random number) and **roughness-only raw/blurred specular selection** (glossy dielectrics were always blurred).
 - **Debug views** (`r.CustomSSGI.DebugView`) to inspect each stage.
+
+### Scope change: diffuse-only, demodulated signal
+
+The first version traced diffuse and specular with stochastic lobe selection and kept separate histories. The review found two structural problems with the specular path: on dielectrics the specular lobe was picked only ~4% of the time, so a 25x-weighted sample arrived about once every 25 frames (fireflies after accumulation), and reflections were reprojected with surface motion, which smears them when the camera moves. Fixing both is essentially a separate SSR denoiser.
+
+UE's own SSGI is also diffuse-only and leaves reflections to SSR/Lumen, so the plugin now does the same:
+- **Every ray is a cosine-weighted diffuse ray.** No ray budget is lost to the specular lobe; the specular render targets, blur and history are gone.
+- **Albedo demodulation.** The trace, blur and temporal filter work on incoming radiance only; `BaseColor * (1 - F) * (1 - Metallic)` is applied at composition. Texture detail no longer goes through the blur and accumulation, and `(1 - F)` leaves the reflected energy to UE's reflections.
+- **Project settings:** `r.DynamicGlobalIlluminationMethod=0` (no Lumen GI on top of the custom GI) and `r.ReflectionMethod=2` (SSR), matching the conditions UE SSGI is compared under.
 
 ### Runtime tuning (console variables)
 
@@ -196,7 +206,7 @@ A source-level comparison with UE's built-in SSGI ([Docs/UE_SSGI_Comparison.md](
 | `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.0025 | Diffuse temporal blend weight; lower accumulates longer. Floor of the adaptive weight when `Temporal.Adaptive` is on. |
 | `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
 | `r.CustomSSGI.Temporal.ClampGamma` | 99 | Variance clipping strength; lower is more responsive, `<= 0` disables. |
-| `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: accumulated GI only, 3: history length, 4: history rejection mask, 5: ray hit mask. |
+| `r.CustomSSGI.DebugView` | 0 | 1: raw 1spp trace, 2: accumulated GI only, 3: history length, 4: history rejection mask, 5: ray hit mask, 6: lighting before albedo modulation. |
 
 ### Code quality
 - Removed several hundred lines of dead/commented-out experiments across the shader and plugin C++.
@@ -318,7 +328,7 @@ Plugin startup/shutdown logic.
 Defines the custom view extension.
 - lifecycle hooks
 - post-process subscription
-- diffuse/specular history buffers
+- per-view history buffers (lighting + view depth, history length, pre-exposure)
 
 ### `Plugins/CustomSSGI/Source/CustomSSGI/Private/CustomSSGIViewExtension.cpp`
 Core rendering implementation.

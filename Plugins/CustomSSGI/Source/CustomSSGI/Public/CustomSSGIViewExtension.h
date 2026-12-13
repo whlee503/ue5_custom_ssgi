@@ -27,11 +27,12 @@ public:
 
 private:
 	// 프레임 간 시간적 누적을 위한 히스토리 버퍼 (뷰별 분리).
-	// 디퓨즈/스펙큘러는 시간적 특성이 달라 히스토리를 분리해서 관리한다.
 	struct FViewHistory
 	{
+		// 누적된 조명 L (알베도 미포함) + 알파에 기록 당시 뷰 깊이
 		TRefCountPtr<IPooledRenderTarget> Diffuse;
-		TRefCountPtr<IPooledRenderTarget> Specular;
+		// 히스토리 길이 (R16F, 누적 프레임 수)
+		TRefCountPtr<IPooledRenderTarget> Meta;
 		uint64 LastUsedFrame = 0;
 		// 히스토리를 기록한 프레임의 View.PreExposure (0이면 아직 기록 없음)
 		float PreExposure = 0.0f;

@@ -44,10 +44,37 @@ float GetHalton(uint Index, uint Base)
     return Result;
 }
 
+// ==========================================
+// 디퓨즈 알베도 (재변조용)
+// ==========================================
+// 레이 마칭/디노이즈/시간 누적은 알베도를 뺀 '들어오는 빛(L)'만 다루고,
+// 이 값은 최종 합성 때만 곱한다 (알베도 분리, demodulation).
+// 텍스처 디테일이 블러/누적을 거치지 않으므로 뭉개지지 않는다.
+// (1 - F): 반사(UE SSR/리플렉션 캡처)가 가져간 에너지는 빼서 이중 계산을 막는다.
+float3 GetDiffuseAlbedo(FGBufferData GBuffer, float3 TranslatedWorldPos)
+{
+    float3 V = normalize(-TranslatedWorldPos);
+    float NdotV = saturate(dot(GBuffer.WorldNormal, V));
+    float Roughness = GBuffer.Roughness;
+
+    // F0: 수직 입사 반사율. 비금속은 0.04, 금속은 BaseColor를 사용
+    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), GBuffer.BaseColor, GBuffer.Metallic);
+
+    // 프레넬 근사치 (거칠기를 고려한 Schlick)
+    float3 F = F0 + (max(float3(1.0f - Roughness, 1.0f - Roughness, 1.0f - Roughness), F0) - F0) * pow(1.0f - NdotV, 5.0f);
+
+    // 금속은 난반사가 없으므로 0
+    return GBuffer.BaseColor * (1.0f - F) * (1.0f - GBuffer.Metallic);
+}
+
+// ==========================================
+// 첫 번째 패스: 레이 마칭 (MainPS) - 디퓨즈 전용
+// ==========================================
+// 반사(스펙큘러)는 UE의 SSR/리플렉션이 맡고, 이 패스는 모든 레이를 디퓨즈 GI에 쓴다.
+// 출력: RGB = 들어오는 빛 L (알베도 미포함), A = 히트 플래그 (디버그 뷰용)
 void MainPS(
     in float4 SvPosition : SV_Position,
-    out float4 OutDiffuse : SV_Target0,
-    out float4 OutSpecular : SV_Target1)
+    out float4 OutDiffuse : SV_Target0)
 {
     // 화면 해상도에 완벽하게 맞는 UV 추출
     float2 UV = SvPosition.xy * View.BufferSizeAndInvSize.zw;
@@ -61,34 +88,9 @@ void MainPS(
     // '월드 노멀(표면이 바라보는 방향)' 데이터
     FGBufferData GBuffer = ScreenSpaceData.GBuffer;
 
-    float3 BaseColor = GBuffer.BaseColor;
-    float Metallic = GBuffer.Metallic;
-    float Roughness = GBuffer.Roughness;
     float3 WorldNormal = GBuffer.WorldNormal;
 
 
-    // 시선 벡터 (카메라 위치는 0,0,0이므로 현재 위치의 역벡터)
-    float3 V = normalize(-TranslatedWorldPos);
-    float NdotV = saturate(dot(WorldNormal, V));
-
-    // F0: 수직 입사 반사율. 비금속은 0.04, 금속은 BaseColor를 사용
-    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), BaseColor, Metallic);
-
-    // 프레넬 근사치 (Schlick's Approximation)
-    // 거칠기(Roughness)를 고려하여 반사광이 퍼지는 정도를 보정
-    float3 F = F0 + (max(float3(1.0f - Roughness, 1.0f - Roughness, 1.0f - Roughness), F0) - F0) * pow(1.0f - NdotV, 5.0f);
-
-    // 에너지 분배
-    float3 kS = F; // Specular 비율
-    float3 kD = 1.0f - kS; // Diffuse 비율
-    kD *= (1.0f - Metallic); // 금속은 난반사가 없으므로 0으로 만듭니다.
-        
-    
-    // 시선 벡터 (View Direction) 계산
-    // 카메라는 (0,0,0)에 있으므로, 픽셀 위치를 정규화(길이를 1로 만듦)하면 시선 방향
-    float3 ViewDir = normalize(TranslatedWorldPos);
-    
-    
     // ==========================================
     // 월드 공간 -> 탄젠트 공간 변환 기저 벡터 (Basis Vectors)
     // ==========================================
@@ -104,93 +106,36 @@ void MainPS(
     // 1. 공간적 고정 시드 (Spatial Seed) - 픽셀마다 고유한 시작점(Offset) 부여
     float SpatialSeed1 = Hash(SvPosition.xy * 12.34f);
     float SpatialSeed2 = Hash(SvPosition.xy * 56.78f);
-    float SpatialSeed3 = Hash(SvPosition.xy * 90.12f);
-    float SpatialSeed4 = Hash(SvPosition.xy * 34.56f);
-    
+    float SpatialSeed3 = Hash(SvPosition.xy * 34.56f);
+
     // 시간적 할톤 시퀀스 (Temporal Halton) - 매 프레임 빈틈없이 채우는 수열
     // Halton의 Base는 반드시 소수
     uint FrameCounter = View.StateFrameIndex % 1024;
     float Halton2 = GetHalton(FrameCounter, 2); // X축 (CosTheta 용)
     float Halton3 = GetHalton(FrameCounter, 3); // Y축 (Phi 용)
-    float Halton5 = GetHalton(FrameCounter, 5); // Z축 (Lobe 확률 룰렛 용)
-    float Halton7 = GetHalton(FrameCounter, 7); // W축 (레이 시작 지터 용)
+    float Halton5 = GetHalton(FrameCounter, 5); // Z축 (레이 시작 지터 용)
 
     // 크랜리-패터슨 회전 결합 (Cranley-Patterson Rotation)
     // 픽셀의 고유한 공간 난수에, 매 프레임 변하는 할톤 수열을 더해서 0~1 사이로 순환
     float Rand1 = frac(SpatialSeed1 + Halton2);
     float Rand2 = frac(SpatialSeed2 + Halton3);
-    float Rand3 = frac(SpatialSeed3 + Halton5); // 로브 선택용 난수
-    float Rand4 = frac(SpatialSeed4 + Halton7); // 레이 시작 지터용 난수 (방향과 독립이어야 함)
-    
-    
+    float Rand3 = frac(SpatialSeed3 + Halton5); // 레이 시작 지터용 난수 (방향과 독립이어야 함)
+
+
     // ==========================================
-    // 방향 1: 디퓨즈용 무작위 난반사 벡터 (Cosine-Weighted)
+    // 레이 방향: 코사인 가중 반구 샘플링 (Cosine-Weighted)
     // ==========================================
+    // pdf = cosθ/π 이므로 램버트 적분 (알베도/π)·L·cosθ / pdf = 알베도·L 이 된다.
+    // 즉 히트 지점의 radiance를 그대로 평균하면 되고, 알베도는 합성 때 곱한다.
     float CosThetaD = sqrt(1.0f - Rand1);
     float SinThetaD = sqrt(Rand1);
     float PhiD = 2.0f * 3.141592f * Rand2;
-    
+
     float3 TangentSpaceDiff = float3(cos(PhiD) * SinThetaD, sin(PhiD) * SinThetaD, CosThetaD);
-    float3 DiffuseDir = Tangent * TangentSpaceDiff.x + Binormal * TangentSpaceDiff.y + WorldNormal * TangentSpaceDiff.z;
+    float3 RayDir = Tangent * TangentSpaceDiff.x + Binormal * TangentSpaceDiff.y + WorldNormal * TangentSpaceDiff.z;
 
-    // ==========================================
-    // 방향 2: 스펙큘러용 GGX 임포턴스 샘플링 벡터 (Roughness 반영)
-    // ==========================================
-    // 에픽게임즈 PBR 규칙: 시각적 선형성을 위해 Roughness를 제곱해서 사용 (a = Roughness^2).
-    float a = clamp(Roughness * Roughness, 0.001f, 1.0f);
-    float a2 = a * a;
 
-    // GGX 분포 공식에 따라 미세면의 기울기(Theta)와 회전(Phi)을 구합니다.
-    float PhiS = 2.0f * 3.141592f * Rand2;
-    float CosThetaS = sqrt((1.0f - Rand1) / (1.0f + (a2 - 1.0f) * Rand1));
-    float SinThetaS = sqrt(max(1.0f - CosThetaS * CosThetaS, 0.0f));
 
-    // 탄젠트 공간에서의 미세면 노멀 (Half-Vector, H)
-    float3 TangentSpaceH = float3(cos(PhiS) * SinThetaS, sin(PhiS) * SinThetaS, CosThetaS);
-    
-    // 월드 공간의 미세면 노멀(H)로 변환
-    float3 H = Tangent * TangentSpaceH.x + Binormal * TangentSpaceH.y + WorldNormal * TangentSpaceH.z;
-
-    // 최종 스펙큘러 방향: 시선(ViewDir)을 매끈한 WorldNormal이 아니라, 삐뚤어진 미세면(H)에 튕겨냄
-    float3 SpecularDir = reflect(ViewDir, H);
-
-    // 빛이 표면 아래로 뚫고 들어가는 것을 방지
-    if (dot(SpecularDir, WorldNormal) < 0.0f)
-    {
-        SpecularDir = -SpecularDir;
-    }
-    
-    
-    
-    // ==========================================
-    // 확률적 로브 선택 (Stochastic Lobe Selection)
-    // ==========================================
-    // 스펙큘러와 디퓨즈의 에너지 크기(Luminance)
-    float SpecEnergy = dot(kS, float3(0.3333f, 0.3333f, 0.3333f));
-    float DiffuseEnergy = dot(kD * BaseColor, float3(0.3333f, 0.3333f, 0.3333f));
-    
-    // 전체 산란되는 빛 중에서 스펙큘러가 차지하는 비중을 확률로 씀
-    float SpecProbability = SpecEnergy / max(SpecEnergy + DiffuseEnergy, 0.0001f);
-    
-    
-    float3 RayDir;
-    bool bIsSpecularRay; // 이 픽셀이 어떤 레이를 쐈는지 기억해 둡니다.
-
-    if (Rand3 < SpecProbability)
-    {
-        // 이 픽셀은 거울 반사(Specular) 레이
-        RayDir = SpecularDir;
-        bIsSpecularRay = true;
-    }
-    else
-    {
-        // 이 픽셀은 난반사(Diffuse) 레이
-        RayDir = DiffuseDir;
-        bIsSpecularRay = false;
-    }
-    
- 
-   
     // ================= 본격적인 레이 마칭 (Screen-Space DDA) =================
     // 최대 탐색 거리(MaxRayLength)와 스텝 수(MaxSteps)는 CVar로 튜닝 가능.
 
@@ -235,8 +180,8 @@ void MainPS(
     // 지터링 (Jittering): 픽셀마다 시작 위치를 무작위로 (0.0 ~ 1.0 스텝)
     // 주의: 방향 샘플링(CosTheta)에 쓴 Rand1을 재사용하면 법선 방향 레이는 항상 지터≈0,
     // 경사 방향 레이는 항상 ≈1스텝 늦게 출발하는 구조적 편향이 생긴다.
-    // 프레임이 지나도 평균으로 사라지지 않으므로 독립 차원(Rand4)을 쓴다.
-    float JitterOffset = Rand4;
+    // 프레임이 지나도 평균으로 사라지지 않으므로 독립 차원(Rand3)을 쓴다.
+    float JitterOffset = Rand3;
     
     // 시작점에 Jitter를 더해서 레이마다 걷는 템포를 엇갈리게
     float2 CurrentUV = StartUV + StepUV * JitterOffset;
@@ -301,7 +246,7 @@ void MainPS(
     
     
     // ==========================================
-    // 최종 GI 색상 계산 (에너지 보존 법칙 적용)
+    // 최종 출력: 들어오는 빛 L (알베도는 합성 때 곱함)
     // ==========================================
     if (bHit)
     {
@@ -312,60 +257,13 @@ void MainPS(
         float DistanceFade = saturate(1.0f - HitDistance / MaxGIDistance);
         DistanceFade *= DistanceFade;
 
-        // 몬테카를로 적분의 핵심: 자신이 당첨된 확률(PDF)로 나누어 주어야 에너지가 보존
-        if (bIsSpecularRay)
-        {
-            // ==========================================
-            // 물리적으로 완벽한 GGX Specular 가중치 계산
-            // ==========================================
-            // 1. 미세면 노멀(Half-Vector) 정확한 재계산 (표면 아래로 뒤집힌 레이 방어)
-            float3 ActualH = normalize(V + RayDir);
-            
-            float NdotL = saturate(dot(WorldNormal, RayDir));
-            float NdotH = saturate(dot(WorldNormal, ActualH));
-            float VdotH = saturate(dot(V, ActualH));
-            float NdotV_clamped = max(NdotV, 0.001f);
-
-            // 2. 진짜 미세면 프레넬 (Fresnel) - NdotV가 아닌 VdotH 사용
-            float3 F_microfacet = F0 + (max(float3(1.0f - Roughness, 1.0f - Roughness, 1.0f - Roughness), F0) - F0) * pow(1.0f - VdotH, 5.0f);
-
-            // 3. 지오메트리 섀도잉 (Geometry Term - Schlick-GGX)
-            float k = a / 2.0f; // a는 상단에서 구한 Roughness^2
-            float G1_V = NdotV_clamped / (NdotV_clamped * (1.0f - k) + k);
-            float G1_L = NdotL / (NdotL * (1.0f - k) + k);
-            float G = G1_V * G1_L;
-
-            // 4. 몬테카를로 BRDF 가중치 (Weight)
-            // 공식: (F * G * VdotH) / (NdotV * NdotH)
-            float3 SpecularWeight = (F_microfacet * G * VdotH) / max(NdotV_clamped * NdotH, 0.0001f);
-
-            // 실제 거울 반사는 거리에 따라 감쇠하지 않으므로, Roughness가 낮을수록
-            // 감쇠를 완화한다 (거울: 감쇠 없음, 거친 표면: 디퓨즈와 동일한 감쇠).
-            float SpecularFade = lerp(1.0f, DistanceFade, Roughness);
-
-            // 5. 스펙큘러 레이 결괏값 도출 (SpecularWeight 사용)
-            float3 FinalSpecular = HitColor * SpecularWeight * SpecularFade / max(SpecProbability, 0.001f);
-
-            // 스펙큘러에 기록, 디퓨즈는 비움 (디퓨즈 알파 = 히트 플래그, 디버그 뷰용)
-            OutSpecular = float4(FinalSpecular, 1.0f);
-            OutDiffuse = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        }
-        else
-        {
-            // 디퓨즈 레이 결괏값 도출
-            float3 FinalDiffuse = HitColor * BaseColor * kD * DistanceFade / max(1.0f - SpecProbability, 0.001f);
-            
-            //디퓨즈에 기록, 스펙큘러는 비움
-            OutDiffuse = float4(FinalDiffuse, 1.0f);
-            OutSpecular = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        }
-        
+        // 알파 1 = 히트 (디버그 뷰용)
+        OutDiffuse = float4(HitColor * DistanceFade, 1.0f);
     }
     else
     {
-        // 빗나갔을 경우 둘 다 비움 (디퓨즈 알파 0 = 미스)
+        // 빗나갔을 경우 비움 (알파 0 = 미스)
         OutDiffuse = float4(0.0f, 0.0f, 0.0f, 0.0f);
-        OutSpecular = float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
 }
 
@@ -375,12 +273,10 @@ void MainPS(
 // 두 번째 패스: 디노이즈 X축 (DenoiseX_PS)
 // ==========================================
 Texture2D NoisyDiffuseTexture;
-Texture2D NoisySpecularTexture;
 
 void DenoiseX_PS(
     in float4 SvPosition : SV_Position,
-    out float4 OutIntermDiffuse : SV_Target0,
-    out float4 OutIntermSpecular : SV_Target1
+    out float4 OutIntermDiffuse : SV_Target0
 )
 {
     // 언리얼 엔진의 '진짜 화면' 한계선
@@ -397,7 +293,6 @@ void DenoiseX_PS(
     float3 CenterNormal = CenterData.GBuffer.WorldNormal;
 
     float3 BlurredDiffuse = float3(0.0f, 0.0f, 0.0f);
-    float3 BlurredSpecular = float3(0.0f, 0.0f, 0.0f);
     float WeightSum = 0.0f;
 
 
@@ -465,22 +360,18 @@ void DenoiseX_PS(
 
         // 정수 픽셀 좌표로 직접 Load (샘플러 오버헤드 제거)
         float3 SampleDiff = NoisyDiffuseTexture.Load(int3(OffsetPixel, 0)).rgb;
-        float3 SampleSpec = NoisySpecularTexture.Load(int3(OffsetPixel, 0)).rgb;
 
         // 가중치를 곱해서 누적
         BlurredDiffuse += SampleDiff * FinalWeight;
-        BlurredSpecular += SampleSpec * FinalWeight;
         WeightSum += FinalWeight;
     }
 
     if (WeightSum > 0.0f)
     {
         BlurredDiffuse /= WeightSum;
-        BlurredSpecular /= WeightSum;
     }
 
     OutIntermDiffuse = float4(BlurredDiffuse, 1.0f);
-    OutIntermSpecular = float4(BlurredSpecular, 1.0f);
 }
 
 
@@ -488,17 +379,16 @@ void DenoiseX_PS(
 // ==================================================
 // 세 번째 패스: 디노이즈 (Y축) & 화면 합성 (DenoiseY_PS)
 // ==================================================
-Texture2D IntermediateDiffuseTexture;  // X 패스에서 가로 블러된 디퓨즈
-Texture2D IntermediateSpecularTexture; // X 패스에서 가로 블러된 스펙큘러
-Texture2D HistoryDiffuseTexture;
-Texture2D HistorySpecularTexture;
+Texture2D IntermediateDiffuseTexture;  // X 패스에서 가로 블러된 L
+Texture2D HistoryDiffuseTexture;       // RGB: 누적된 L, A: 기록 당시 뷰 깊이
+Texture2D HistoryMetaTexture;          // R: 히스토리 길이 (누적 프레임 수)
 SamplerState CommonSampler;
 
 void DenoiseY_PS(
     in float4 SvPosition : SV_Position,
     out float4 OutFinalColor : SV_Target0,
     out float4 OutPureDiffuse : SV_Target1,
-    out float4 OutPureSpecular : SV_Target2
+    out float4 OutMeta : SV_Target2
 )
 {
     float2 UV = SvPosition.xy * View.BufferSizeAndInvSize.zw;
@@ -518,7 +408,6 @@ void DenoiseY_PS(
 
 
     float3 BlurredDiffuse = float3(0.0f, 0.0f, 0.0f);
-    float3 BlurredSpecular = float3(0.0f, 0.0f, 0.0f);
     float WeightSum = 0.0f;
 
     // 네이버후드 클리핑용 1/2차 모멘트 (블러 루프에서 함께 수집 - 추가 텍스처 읽기 없음)
@@ -526,8 +415,6 @@ void DenoiseY_PS(
     // 블록 형태 아티팩트를 만들므로, 평균±γσ(variance clipping)로 부드럽게 제한한다.
     float3 MomentDiffuse1 = float3(0.0f, 0.0f, 0.0f);
     float3 MomentDiffuse2 = float3(0.0f, 0.0f, 0.0f);
-    float3 MomentSpecular1 = float3(0.0f, 0.0f, 0.0f);
-    float3 MomentSpecular2 = float3(0.0f, 0.0f, 0.0f);
     float NeighborCount = 0.0f;
 
     // --------------------------------------------------
@@ -597,18 +484,14 @@ void DenoiseY_PS(
 
         // Y 패스는 X 패스의 'Intermediate' 텍스처를 읽는다
         float3 SampleDiff = IntermediateDiffuseTexture.Load(int3(OffsetPixel, 0)).rgb;
-        float3 SampleSpec = IntermediateSpecularTexture.Load(int3(OffsetPixel, 0)).rgb;
 
         // 네이버후드 클리핑용: 현재 프레임 신호의 1/2차 모멘트 수집
         MomentDiffuse1 += SampleDiff;
         MomentDiffuse2 += SampleDiff * SampleDiff;
-        MomentSpecular1 += SampleSpec;
-        MomentSpecular2 += SampleSpec * SampleSpec;
         NeighborCount += 1.0f;
 
         // 가중치를 곱해서 누적
         BlurredDiffuse += SampleDiff * FinalWeight;
-        BlurredSpecular += SampleSpec * FinalWeight;
 
         WeightSum += FinalWeight;
     }
@@ -616,22 +499,10 @@ void DenoiseY_PS(
     if (WeightSum > 0.0f)
     {
         BlurredDiffuse /= WeightSum;
-        BlurredSpecular /= WeightSum;
     }
-
-
-    float CenterRoughness = CenterData.GBuffer.Roughness;
 
     float3 CurrentDiffuse = BlurredDiffuse;
 
-    // 매끈한 표면은 블러된 스펙큘러 대신 원시(Raw) 스펙큘러를 사용 (선명한 반사 보존).
-    // 반사 로브의 폭은 거칠기만으로 정해진다. 예전 식 max(Roughness, 1 - Metallic)은
-    // 비금속이면 항상 1이 되어 광택 비금속(바닥 등)의 반사까지 블러했다.
-    // 금속/비금속 차이는 이미 스펙큘러 에너지(F0, 로브 선택 확률)에 반영되어 있다.
-    float3 RawSpecular = NoisySpecularTexture.SampleLevel(CommonSampler, UV, 0).rgb;
-
-    float3 CurrentSpecular = lerp(RawSpecular, BlurredSpecular, saturate(CenterRoughness * 3.0f));
-    
     
     // ==========================================
     // 재투영 (Reprojection): 카메라 움직임 보정 (Static Environment)
@@ -653,19 +524,16 @@ void DenoiseY_PS(
 
     // 과거 데이터 꺼내오기
     // 디퓨즈 히스토리 알파: 그 텍셀을 기록한 표면의 (당시 카메라 기준) 뷰 깊이.
-    // 스펙큘러 히스토리 알파: 그 텍셀의 누적 프레임 수(히스토리 길이).
+    // 메타 히스토리: 그 텍셀의 누적 프레임 수(히스토리 길이).
     float4 HistoryDiffuseSample = HistoryDiffuseTexture.SampleLevel(CommonSampler, PastUV, 0);
     float3 HistoryDiffuse = HistoryDiffuseSample.rgb;
     float HistoryViewDepth = HistoryDiffuseSample.a;
-    float4 HistorySpecularSample = HistorySpecularTexture.SampleLevel(CommonSampler, PastUV, 0);
-    float3 HistorySpecular = HistorySpecularSample.rgb;
-    float PrevHistoryLength = HistorySpecularSample.a;
+    float PrevHistoryLength = HistoryMetaTexture.SampleLevel(CommonSampler, PastUV, 0).r;
 
     // 씬 컬러는 View.PreExposure가 곱해진 값이라 GI 히스토리도 기록 당시 노출 단위로 저장되어 있다.
     // 자동 노출로 PreExposure가 바뀌면 현재 단위로 환산해야 긴 누적이 옛 밝기를 끌고 오지 않는다.
     // (UE SSGI의 PrevSceneColorPreExposureCorrection과 같은 처리)
     HistoryDiffuse *= HistoryPreExposureCorrection;
-    HistorySpecular *= HistoryPreExposureCorrection;
 
     // ==========================================
     // 히스토리 유효성 검증 (Disocclusion 기각)
@@ -698,16 +566,10 @@ void DenoiseY_PS(
         HistoryDiffuse = clamp(HistoryDiffuse,
             MeanDiffuse - SigmaDiffuse * TemporalClampGamma,
             MeanDiffuse + SigmaDiffuse * TemporalClampGamma);
-
-        float3 MeanSpecular = MomentSpecular1 / NeighborCount;
-        float3 SigmaSpecular = sqrt(max(MomentSpecular2 / NeighborCount - MeanSpecular * MeanSpecular, 0.0f));
-        HistorySpecular = clamp(HistorySpecular,
-            MeanSpecular - SigmaSpecular * TemporalClampGamma,
-            MeanSpecular + SigmaSpecular * TemporalClampGamma);
     }
 
     // ==========================================
-    // 속성에 맞춘 시간적(Temporal) 알파 분리
+    // 시간적(Temporal) 누적
     // ==========================================
     bool bHistoryValid = bPastUVValid && bHistoryDepthValid;
 
@@ -715,11 +577,8 @@ void DenoiseY_PS(
     // FP16에서 정수가 정확히 표현되는 2048에서 멈춘다 (그 이상은 알파 하한이 지배).
     float HistoryLength = bHistoryValid ? min(PrevHistoryLength + 1.0f, 2048.0f) : 1.0f;
 
-    // 디퓨즈: 노이즈가 많으므로 낮은 알파로 길게 누적 (CVar로 튜닝 가능)
+    // 노이즈가 많으므로 낮은 알파로 길게 누적 (CVar로 튜닝 가능)
     float DiffuseAlpha = DiffuseTemporalAlpha;
-
-    // 스펙큘러: 거울(Roughness=0)이면 1.0(과거 무시/잔상 제거), 거칠면 0.05(과거 중시)
-    float SpecularAlpha = lerp(1.0f, .05f, saturate(CenterRoughness * 16.0f));
 
     if (AdaptiveTemporal != 0)
     {
@@ -727,20 +586,19 @@ void DenoiseY_PS(
         // 고정 알파만 쓰면 히스토리가 막 리셋된 픽셀(시작 직후, 디스오클루전, 화면 가장자리)이
         // 첫 프레임의 1spp 노이즈를 (1-α)^n 속도로만 잊는다 (α=0.0025면 반감에 ~277프레임).
         // 1/N은 처음 N 프레임 동안 산술 평균과 같아서, 분산이 1/N로 바로 줄어든다.
-        float InvLength = 1.0f / HistoryLength;
-        DiffuseAlpha = max(InvLength, DiffuseAlpha);
-        SpecularAlpha = max(InvLength, SpecularAlpha);
+        DiffuseAlpha = max(1.0f / HistoryLength, DiffuseAlpha);
     }
 
     if (!bHistoryValid)
     {
         DiffuseAlpha = 1.0f;
-        SpecularAlpha = 1.0f;
     }
 
-    // 각각 누적
     float3 AccumulatedDiffuse = lerp(HistoryDiffuse, CurrentDiffuse, DiffuseAlpha);
-    float3 AccumulatedSpecular = lerp(HistorySpecular, CurrentSpecular, SpecularAlpha);
+
+    // 알베도 재변조: 누적된 빛 L에 이 픽셀의 디퓨즈 알베도를 곱해 최종 GI를 만든다.
+    float3 DiffuseAlbedo = GetDiffuseAlbedo(CenterData.GBuffer, CenterPos);
+    float3 FinalGI = AccumulatedDiffuse * DiffuseAlbedo;
 
 
     // 히스토리 알파에 저장할 이 픽셀의 뷰 깊이.
@@ -753,16 +611,16 @@ void DenoiseY_PS(
     {
         OutFinalColor = float4(OriginalColor, 1.0f);
         OutPureDiffuse = float4(0.0f, 0.0f, 0.0f, HistoryDepthToStore);
-        OutPureSpecular = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        OutMeta = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     else
     {
-        // Target 0: 이번 프레임 화면에 보여줄 완성본 (원본 + 누적 GI)
-        OutFinalColor = float4(OriginalColor + AccumulatedDiffuse + AccumulatedSpecular, 1.0f);
+        // Target 0: 이번 프레임 화면에 보여줄 완성본 (원본 + 재변조된 GI)
+        OutFinalColor = float4(OriginalColor + FinalGI, 1.0f);
 
-        // Target 1/2: 다음 프레임을 위해 저장할 순수 GI (디퓨즈 알파 = 뷰 깊이, 스펙큘러 알파 = 히스토리 길이)
+        // Target 1/2: 다음 프레임을 위해 저장할 히스토리 (알베도를 뺀 L + 뷰 깊이, 히스토리 길이)
         OutPureDiffuse = float4(AccumulatedDiffuse, HistoryDepthToStore);
-        OutPureSpecular = float4(AccumulatedSpecular, HistoryLength);
+        OutMeta = float4(HistoryLength, 0.0f, 0.0f, 0.0f);
     }
 
     // ==========================================
@@ -776,13 +634,18 @@ void DenoiseY_PS(
         {
             if (DebugView == 1)
             {
-                // 1: 레이 마칭 원시 출력 (1spp, 디노이즈 전)
-                DebugColor = NoisyDiffuseTexture.Load(int3(CenterPixelPos, 0)).rgb + RawSpecular;
+                // 1: 레이 마칭 원시 출력 (1spp, 디노이즈 전, 알베도 재변조)
+                DebugColor = NoisyDiffuseTexture.Load(int3(CenterPixelPos, 0)).rgb * DiffuseAlbedo;
             }
             else if (DebugView == 2)
             {
-                // 2: 디노이즈 + 시간 누적된 GI만 (씬 컬러 제외)
-                DebugColor = AccumulatedDiffuse + AccumulatedSpecular;
+                // 2: 디노이즈 + 시간 누적된 GI만 (씬 컬러 제외, 알베도 재변조)
+                DebugColor = FinalGI;
+            }
+            else if (DebugView == 6)
+            {
+                // 6: 알베도를 뺀 누적 조명 L (디노이저가 실제로 다루는 신호)
+                DebugColor = AccumulatedDiffuse;
             }
             else if (DebugView == 3)
             {

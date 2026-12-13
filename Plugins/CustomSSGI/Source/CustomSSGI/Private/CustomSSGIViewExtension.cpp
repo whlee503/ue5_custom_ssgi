@@ -62,11 +62,12 @@ static TAutoConsoleVariable<int32> CVarCustomSSGIDebugView(
 	TEXT("r.CustomSSGI.DebugView"), 0,
 	TEXT("Debug visualization of the SSGI pipeline (output only, history keeps updating).\n")
 	TEXT(" 0: off\n")
-	TEXT(" 1: raw ray march output (1spp, before denoising)\n")
-	TEXT(" 2: denoised + accumulated GI only (no scene color)\n")
+	TEXT(" 1: raw ray march output (1spp, before denoising, albedo applied)\n")
+	TEXT(" 2: denoised + accumulated GI only (no scene color, albedo applied)\n")
 	TEXT(" 3: history length (red: just reset -> green: 256+ frames)\n")
 	TEXT(" 4: history rejection mask (red: depth mismatch, blue: off-screen, dark green: valid)\n")
-	TEXT(" 5: ray hit mask (white: hit, black: miss)"),
+	TEXT(" 5: ray hit mask (white: hit, black: miss)\n")
+	TEXT(" 6: accumulated lighting before albedo modulation (the signal the denoiser works on)"),
 	ECVF_RenderThreadSafe);
 
 // ================== Pass 1: 레이 마칭 (MainPS) ==================
@@ -108,7 +109,6 @@ class FCustomSSGIDenoiseXPS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
 
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisyDiffuseTexture)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisySpecularTexture)
 
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
@@ -131,17 +131,15 @@ class FCustomSSGIDenoiseYPS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, MySceneColor)
 		SHADER_PARAMETER_SAMPLER(SamplerState, MySceneColorSampler)
 
-		// Pass 1의 원시 출력 (매끈한 표면은 블러 대신 원시 스펙큘러 사용, 디버그 뷰는 디퓨즈 알파의 히트 플래그 사용)
+		// Pass 1의 원시 출력 (디버그 뷰: 원시 L, 알파의 히트 플래그)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisyDiffuseTexture)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NoisySpecularTexture)
 
-		// 이전 프레임 히스토리
+		// 이전 프레임 히스토리 (누적 L + 뷰 깊이, 히스토리 길이)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryDiffuseTexture)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistorySpecularTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, HistoryMetaTexture)
 
 		// Pass 2(가로 블러)의 결과물
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, IntermediateDiffuseTexture)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, IntermediateSpecularTexture)
 
 		SHADER_PARAMETER_SAMPLER(SamplerState, CommonSampler)
 
@@ -187,9 +185,16 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 
 					FScreenPassTexture SceneColor = Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
 
-					// GI 출력용 텍스처 Desc (씬 컬러와 동일 규격)
-					FRDGTextureDesc Desc = SceneColor.Texture->Desc;
-					Desc.Flags |= TexCreate_RenderTargetable;
+					// GI 텍스처 Desc. 씬 컬러 포맷에 기대지 않고 FP16 RGBA로 명시한다
+					// (알파에 뷰 깊이를 저장하므로 알파 채널이 없는 R11G11B10이면 안 된다).
+					const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(
+						SceneColor.Texture->Desc.Extent, PF_FloatRGBA, FClearValueBinding::Black,
+						TexCreate_RenderTargetable | TexCreate_ShaderResource);
+
+					// 히스토리 길이 전용 Desc (R16F: 2048까지 정수를 정확히 표현)
+					const FRDGTextureDesc MetaDesc = FRDGTextureDesc::Create2D(
+						Desc.Extent, PF_R16F, FClearValueBinding::Black,
+						TexCreate_RenderTargetable | TexCreate_ShaderResource);
 
 					// 이 뷰의 히스토리 슬롯 (없으면 생성)
 					const uint32 ViewKey = View.GetViewKey();
@@ -225,13 +230,13 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						AddClearRenderTargetPass(GraphBuilder, CurrentHistoryDiffuse, FLinearColor::Black);
 					}
 
-					FRDGTextureRef CurrentHistorySpecular = nullptr;
-					if (!bResetHistory && History->Specular.IsValid() && History->Specular->GetDesc().Extent == Desc.Extent)
-						CurrentHistorySpecular = GraphBuilder.RegisterExternalTexture(History->Specular);
+					FRDGTextureRef CurrentHistoryMeta = nullptr;
+					if (!bResetHistory && History->Meta.IsValid() && History->Meta->GetDesc().Extent == Desc.Extent)
+						CurrentHistoryMeta = GraphBuilder.RegisterExternalTexture(History->Meta);
 					else
 					{
-						CurrentHistorySpecular = GraphBuilder.CreateTexture(Desc, TEXT("DummyHistorySpecular"));
-						AddClearRenderTargetPass(GraphBuilder, CurrentHistorySpecular, FLinearColor::Black);
+						CurrentHistoryMeta = GraphBuilder.CreateTexture(MetaDesc, TEXT("DummyHistoryMeta"));
+						AddClearRenderTargetPass(GraphBuilder, CurrentHistoryMeta, FLinearColor::Black);
 					}
 
 					// 히스토리는 기록 당시 PreExposure 단위로 저장되어 있으므로 현재 단위로 환산할 비율을 구한다.
@@ -246,14 +251,12 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					FRHISamplerState* BilinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
 					// ==========================================
-					// Pass 1: 레이 마칭 (1spp 노이즈 GI 생성)
+					// Pass 1: 레이 마칭 (1spp 노이즈 L 생성, 디퓨즈 전용)
 					// ==========================================
 					FRDGTextureRef NoisyDiffuse = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_NoisyDiffuse"));
-					FRDGTextureRef NoisySpecular = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_NoisySpecular"));
 
 					FCustomSSGIShaderPS::FParameters* Pass1Params = GraphBuilder.AllocParameters<FCustomSSGIShaderPS::FParameters>();
 					Pass1Params->RenderTargets[0] = FRenderTargetBinding(NoisyDiffuse, ERenderTargetLoadAction::ENoAction);
-					Pass1Params->RenderTargets[1] = FRenderTargetBinding(NoisySpecular, ERenderTargetLoadAction::ENoAction);
 					Pass1Params->View = View.ViewUniformBuffer;
 					Pass1Params->SceneTextures = SceneTextureParams;
 					Pass1Params->MySceneColor = SceneColor.Texture;
@@ -272,15 +275,12 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					// Pass 2: 가로 방향 바이래터럴 블러
 					// ==========================================
 					FRDGTextureRef IntermediateDiffuse = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_IntermDiffuse"));
-					FRDGTextureRef IntermediateSpecular = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_IntermSpecular"));
 
 					FCustomSSGIDenoiseXPS::FParameters* PassXParams = GraphBuilder.AllocParameters<FCustomSSGIDenoiseXPS::FParameters>();
 					PassXParams->RenderTargets[0] = FRenderTargetBinding(IntermediateDiffuse, ERenderTargetLoadAction::ENoAction);
-					PassXParams->RenderTargets[1] = FRenderTargetBinding(IntermediateSpecular, ERenderTargetLoadAction::ENoAction);
 					PassXParams->View = View.ViewUniformBuffer;
 					PassXParams->SceneTextures = SceneTextureParams;
 					PassXParams->NoisyDiffuseTexture = NoisyDiffuse;
-					PassXParams->NoisySpecularTexture = NoisySpecular;
 
 					TShaderMapRef<FCustomSSGIDenoiseXPS> PixelShaderX(GetGlobalShaderMap(View.GetFeatureLevel()));
 					FPixelShaderUtils::AddFullscreenPass(
@@ -294,22 +294,20 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					// ==========================================
 					FRDGTextureRef FinalTexture = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_Final"));
 					FRDGTextureRef PureDiffuse = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_PureDiffuse"));
-					FRDGTextureRef PureSpecular = GraphBuilder.CreateTexture(Desc, TEXT("CustomSSGI_PureSpecular"));
+					FRDGTextureRef HistoryMetaOut = GraphBuilder.CreateTexture(MetaDesc, TEXT("CustomSSGI_HistoryMeta"));
 
 					FCustomSSGIDenoiseYPS::FParameters* PassYParams = GraphBuilder.AllocParameters<FCustomSSGIDenoiseYPS::FParameters>();
 					PassYParams->RenderTargets[0] = FRenderTargetBinding(FinalTexture, ERenderTargetLoadAction::ENoAction);
 					PassYParams->RenderTargets[1] = FRenderTargetBinding(PureDiffuse, ERenderTargetLoadAction::ENoAction);
-					PassYParams->RenderTargets[2] = FRenderTargetBinding(PureSpecular, ERenderTargetLoadAction::ENoAction);
+					PassYParams->RenderTargets[2] = FRenderTargetBinding(HistoryMetaOut, ERenderTargetLoadAction::ENoAction);
 					PassYParams->View = View.ViewUniformBuffer;
 					PassYParams->SceneTextures = SceneTextureParams;
 
 					PassYParams->IntermediateDiffuseTexture = IntermediateDiffuse;
-					PassYParams->IntermediateSpecularTexture = IntermediateSpecular;
 					PassYParams->NoisyDiffuseTexture = NoisyDiffuse;
-					PassYParams->NoisySpecularTexture = NoisySpecular;
 
 					PassYParams->HistoryDiffuseTexture = CurrentHistoryDiffuse;
-					PassYParams->HistorySpecularTexture = CurrentHistorySpecular;
+					PassYParams->HistoryMetaTexture = CurrentHistoryMeta;
 
 					PassYParams->CommonSampler = BilinearClampSampler;
 					PassYParams->MySceneColor = SceneColor.Texture;
@@ -330,7 +328,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					// 다음 프레임에 쓸 히스토리 저장 (RDG 수명 밖으로 추출)
 					// History는 힙(TUniquePtr)에 있으므로 그래프 실행 시점까지 포인터가 안전하다.
 					GraphBuilder.QueueTextureExtraction(PureDiffuse, &History->Diffuse);
-					GraphBuilder.QueueTextureExtraction(PureSpecular, &History->Specular);
+					GraphBuilder.QueueTextureExtraction(HistoryMetaOut, &History->Meta);
 					History->PreExposure = CurrentPreExposure;
 
 					// 디노이즈까지 완료된 최종 텍스처를 다음 포스트 프로세스 단계로 전달
