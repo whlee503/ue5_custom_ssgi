@@ -4,7 +4,9 @@ A custom Screen Space Global Illumination (SSGI) prototype implemented as a **UE
 
 This project focuses not only on implementing real-time GI, but also on **profiling bottlenecks and optimizing the pipeline for practical performance**.
 
-> **Key result:** Implemented a custom SSGI system on UE5. Reduced the internal custom SSGI pipeline cost from **1.85 ms to 0.46 ms** (~75.13% optimization), and compared it against No GI, Lumen, and UE5 Screen-Space GI in the same test scene. In the final comparison, Custom SSGI measured **5.03 ms Graphics Queue Avg**, adding only **+0.47 ms** over No GI and showing **21.8% lower rendering time than Lumen**.
+> **Key result (current pipeline):** SVGF-denoised, half-resolution, multi-bounce screen-space GI as a UE5 plugin. It costs **0.43 ms** of GPU time (render resolution 1400x788), about the same as UE5's built-in SSGI at Epic quality (0.45 ms). It produces smooth, Lumen-like indirect lighting from one ray per half-resolution pixel, where UE SSGI still shows grain at 16 rays per pixel. UE SSGI traces about 20x more cheaply per ray (HZB, compute), which is the next optimization target. See [Re-measurement](#re-measurement-with-the-current-pipeline-v2).
+>
+> *First version (kept for history):* pipeline cost reduced from 1.85 ms to 0.46 ms; 5.03 ms Graphics Queue Avg vs Lumen 6.43 ms (stat GPU). That pipeline was later replaced; see Follow-up Improvements.
 ---
 
 ## Verification Status
@@ -125,7 +127,7 @@ Pass 2: CustomSSGI_Temporal
 Pass 3: CustomSSGI_Variance
     - spatial 7x7 variance estimate while history < 4 frames
     ↓
-Pass 4: CustomSSGI_Atrous (x5, step 1, 2, 4, 8, 16)
+Pass 4: CustomSSGI_Atrous (x4, step 1, 2, 4, 8)
     - variance-guided edge-aware wavelet filter
     ↓
     (passes 2-4 run at half resolution)
@@ -209,9 +211,9 @@ UE's own SSGI is also diffuse-only and leaves reflections to SSR/Lumen, so the p
 
 The old separable bilateral blur produced square, mosaic-like GI blotches. The Gaussian (σ = 3.45) was truncated at radius 5, where the edge weight is still 0.35, so the kernel was effectively an 11x11 box with hard edges. Each sparse 1spp hit was stamped as a square, and because the blur ran *before* temporal accumulation, freshly reset regions showed those stamps directly. Full analysis: [Docs/CustomSSGI_Review.md](Docs/CustomSSGI_Review.md), section 5.
 
-The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Variance → À-trous x5 → Composite`.
+The filter is now SVGF-style (Schied et al. 2017): `Trace → Temporal → Variance → À-trous x4 → Composite` (x5 until the pipeline moved to half resolution, where 5 iterations covered 130x130 screen pixels).
 - **Temporal first**, with luminance moments for a per-pixel variance estimate (spatial 7x7 estimate while history < 4 frames). Because colour accumulates over hundreds of frames, the sample variance is converted to the variance of the running average (`σ²·α/(2-α)`).
-- **À-trous wavelet** (5x5 B3 spline, step 1-16) with normal, scale-invariant plane-distance and variance-guided luminance edge-stopping: noisy pixels are blurred wide, converged pixels are left almost untouched.
+- **À-trous wavelet** (5x5 B3 spline, step 1-8) with normal, scale-invariant plane-distance and variance-guided luminance edge-stopping: noisy pixels are blurred wide, converged pixels are left almost untouched.
 - **Packed normals** (R10G10B10A2, sky flag in alpha) so filter taps no longer decode the full G-Buffer. Full-precision depth is read from the depth buffer.
 - The old variance clipping (`Temporal.ClampGamma`, effectively off at its default 99) was removed with the blur it depended on.
 
@@ -239,7 +241,7 @@ UE SSGI takes hit radiance from the *previous* frame's scene color, which alread
 | `r.CustomSSGI.MaxSteps` | 40 | Ray marching steps per pixel. |
 | `r.CustomSSGI.Temporal.DiffuseAlpha` | 0.02 | Diffuse temporal blend weight; lower accumulates longer but reacts slower to lighting changes. Floor of the adaptive weight when `Temporal.Adaptive` is on. Was 0.0025 before the SVGF filter. |
 | `r.CustomSSGI.Temporal.Adaptive` | 1 | Blend with `max(1/N, floor)` using the per-pixel history length N; `0` = legacy fixed weight (for A/B). |
-| `r.CustomSSGI.Atrous.Iterations` | 5 | À-trous iterations (step 1, 2, 4, ...); 5 covers 65x65 px. `0` = temporal accumulation only. |
+| `r.CustomSSGI.Atrous.Iterations` | 4 | À-trous iterations (step 1, 2, 4, ...); 4 covers 33x33 trace pixels (66x66 screen pixels at half resolution). `0` = temporal accumulation only. |
 | `r.CustomSSGI.Atrous.PhiLuminance` | 4 | Luminance edge-stopping strength in standard deviations. |
 | `r.CustomSSGI.MultiBounce` | 1 | Weight of extra bounces taken from last frame's GI at the hit point; `0` = single bounce. |
 | `r.CustomSSGI.HalfRes` | 1 | Trace and denoise at half resolution with a joint bilateral upsample; `0` = full resolution (for A/B). |
@@ -257,6 +259,30 @@ UE SSGI takes hit radiance from the *previous* frame's scene color, which alread
 After optimizing the custom SSGI pipeline, I also compared the result against several UE5 GI configurations in the same test scene.
 
 The purpose of this comparison was not to claim that the custom SSGI is a full replacement for Lumen, but to evaluate how much indirect lighting and color bleeding it can provide at a lower rendering cost in a controlled screen-space scenario.
+
+### Re-measurement with the current pipeline (v2)
+
+Measured with `Tools/ssgi_benchmark.py`: same camera (input locked, FOV 70 so only the inside of the box is visible), 1920x1080 window, TSR render resolution 1400x788, RTX 4070 Ti SUPER, VSync off, median of 9 ProfileGPU captures after 600 warm-up frames. The demo map's post process volume overrides the GI method, so the harness switches it on the volume (`--gi=none|ssgi|lumen`); reflections are SSR in every mode. Custom SSGI uses the current defaults (half resolution, 4 à-trous iterations, multi-bounce).
+
+<p align="center">
+  <img src="Docs/GI_Mode_Comparison_v2.png" width="100%" alt="No GI, Custom SSGI, UE SSGI Quality 1 and 3, Lumen, and ceiling close-ups">
+</p>
+
+| Mode | GI passes (graphics queue) | Async compute | Replaced passes | Net vs No GI |
+|---|---:|---:|---|---:|
+| No GI | - | - | (SSAO 0.10 ms + DFAO 0.19 ms run) | - |
+| **Custom SSGI** (1 ray / half-res px) | **0.43 ms** | - | none (SSAO and DFAO still run) | **+0.43 ms** |
+| UE SSGI, Quality 1 (4 rays / half-res px) | 0.18 ms | - | SSAO (-0.10 ms) | +0.08 ms |
+| UE SSGI, Quality 3 = Epic (16 rays / half-res px) | 0.45 ms (0.24-0.88) | - | SSAO (-0.10 ms) | +0.35 ms |
+| Lumen | 0.25 ms | +1.46 ms | SSAO (-0.10 ms), DFAO (-0.17 ms) | about 0 on graphics, +1.46 ms async |
+
+Whole-frame GPU time is not in the table. It moved by up to 1 ms between runs of the *same* mode (No GI: 4.21 ms and 5.21 ms), which is larger than most of the differences; the GI passes themselves repeat within about 0.01 ms.
+
+- **Cost:** about the same as UE SSGI at Epic quality, more than Quality 1. Per ray, UE's trace is far cheaper: `SSGI 700x394` takes 0.04 ms for 4 rays per pixel, while `CustomSSGI_RayMarch` takes 0.19 ms for 1 ray per pixel (~20x per ray). UE marches 8 steps through HZB mips in compute shaders; this plugin marches 40 linear steps through the full-resolution depth buffer in a pixel shader. HZB tracing / compute conversion is the clear next optimization.
+- **Ceiling (lit only indirectly):** Custom (sRGB mean 125, 118, 129) is close to Lumen (114, 107, 102) and smooth. UE SSGI is darker and bluer (69, 64, 110) and still grainy at 16 rays per pixel. The SVGF filter with long temporal accumulation is what makes one ray per pixel smooth. The price is slower reaction to lighting changes than UE's short history.
+- **Statue:** Custom and UE SSGI show green/red bleeding from the side walls; Lumen lights it neutrally.
+
+### First version (v1) comparison, kept for history
 
 ### Compared modes
 
@@ -277,9 +303,9 @@ The purpose of this comparison was not to claim that the custom SSGI is a full r
   <img src="Docs/UE5_SS_Screenshot.png" width="48%" alt="UE5 Screen-Space GI">
 </p>
 
-### Performance comparison
+### v1 performance comparison
 
-Rendering time was measured using **UE5 stat GPU Graphics Queue Total Avg** on an **RTX 4070 Ti** environment.
+These numbers are from the first version of the pipeline (before the review rounds) and are kept for history. Rendering time was measured using **UE5 stat GPU Graphics Queue Total Avg** on an **RTX 4070 Ti** environment.
 
 | Mode                | Rendering Time (Avg.) |   vs Lumen | Extra vs No GI | Estimated FPS |
 | ------------------- | --------------------: | ---------: | -------------: | ------------: |
