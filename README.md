@@ -4,9 +4,10 @@ A custom Screen Space Global Illumination (SSGI) prototype implemented as a **UE
 
 This project focuses not only on implementing real-time GI, but also on **profiling bottlenecks and optimizing the pipeline for practical performance**.
 
-> **Key result (current pipeline):** SVGF-denoised, half-resolution, multi-bounce screen-space GI as a UE5 plugin. It costs **0.43 ms** of GPU time (render resolution 1400x788), about the same as UE5's built-in SSGI at Epic quality (0.45 ms). It produces smooth, Lumen-like indirect lighting from one ray per half-resolution pixel, where UE SSGI still shows grain at 16 rays per pixel. UE SSGI traces about 20x more cheaply per ray (HZB, compute), which is the next optimization target. See [Re-measurement](#re-measurement-with-the-current-pipeline-v2).
+> **Key result:** Custom screen-space GI as a UE5 plugin: one ray per half-resolution pixel, SVGF denoising, hybrid multi-bounce. At render resolution 1400x788 it costs **0.43 ms** of GPU time, about the same as UE5's built-in SSGI at Epic quality (0.45 ms, 16 rays per pixel). Measured against Lumen as the reference image, it is closer than UE SSGI: full-frame mean absolute error **6.6 vs 10.4** (8-bit), and on the ceiling, which receives only indirect light, **18.9 vs 46.1**, with grain at Lumen's level (UE SSGI is grainier even at 16 rays). Where it is weaker: UE SSGI traces about 20x more cheaply per ray, and the statue's shadow side is darker than in Lumen. See [GI Mode Comparison](#gi-mode-comparison).
 >
-> *First version (kept for history):* pipeline cost reduced from 1.85 ms to 0.46 ms; 5.03 ms Graphics Queue Avg vs Lumen 6.43 ms (stat GPU). That pipeline was later replaced; see Follow-up Improvements.
+> *First version:* the original diffuse + specular pipeline was optimized from 1.85 ms to 0.46 ms (Nsight). It was later replaced; see [Profiling and Optimization](#profiling-and-optimization).
+
 ---
 
 ## Verification Status
@@ -24,7 +25,7 @@ That means the repository can be reviewed in two ways:
 
 ## Overview
 <p align="center">
-  <img src="Docs/final_result.png" width="80%" alt="Final result">
+  <img src="Docs/final_result_v2.png" width="80%" alt="Final result: current Custom SSGI pipeline">
 </p>
 
 This project started from a simple question:
@@ -35,12 +36,13 @@ To answer that, I built a custom SSGI pipeline from scratch inside UE5 by:
 
 - registering a custom `FSceneViewExtension`
 - hooking into the post-process stage with **RDG**
-- reconstructing scene information from **G-Buffer**
-- implementing screen-space ray marching
-- adding denoising and temporal accumulation
-- preserving history across frames
-- profiling each pass with **NVIDIA Nsight**
-- redesigning the slowest parts of the pipeline
+- reconstructing scene information from the **G-Buffer**
+- tracing cosine-weighted screen-space rays at half resolution
+- denoising with an **SVGF**-style filter (temporal accumulation, variance estimate, à-trous wavelet)
+- adding extra light bounces from the previous frame's GI
+- preserving per-view history across frames
+- profiling each pass (**NVIDIA Nsight**, UE `ProfileGPU`) and redesigning the slowest parts
+- comparing against UE SSGI and Lumen with an automated benchmark (same camera, GPU timings, per-region image error)
 
 This repository is the technical implementation behind the portfolio project submitted for a graphics programming role.
 
@@ -55,33 +57,25 @@ This repository is the technical implementation behind the portfolio project sub
 - Subscribed to the post-process pipeline before DOF
 
 ### 2. Multi-pass RDG architecture
-- Implemented an RDG-based multi-pass pipeline instead of a single fullscreen shader
-- Structured the pipeline as:
-  1. **Ray Marching Pass**
-  2. **Denoise X Pass**
-  3. **Denoise Y + Temporal Accumulation Pass**
-- Managed intermediate textures and final outputs through RDG
-- Split **diffuse** and **specular** signals into separate render targets for better temporal behavior
+- Five RDG passes instead of a single fullscreen shader: **Ray March → Temporal → Variance → À-trous (x4) → Composite**
+- Trace and filter passes run at half resolution; the composite upsamples to full resolution
+- History (filtered lighting, luminance moments, history length, view depth) is kept across frames with `QueueTextureExtraction`
 
 ### 3. G-Buffer based screen-space GI
-- Read scene textures through UE5 scene texture parameters
-- Reconstructed depth / normal / scene color information
-- Implemented screen-space ray marching and hit testing
-- Extended the prototype from an SSR-style starting point toward indirect diffuse/specular GI
+- Read scene textures through UE5 scene texture parameters (depth, normal, base color, scene color)
+- Cosine-weighted diffuse rays marched through the full-resolution depth buffer, with near-plane clipping and a perspective-correct hit-distance fade
+- Diffuse only, albedo demodulated: the filters work on incoming light, and albedo is multiplied back at full resolution
+- Hybrid multi-bounce: hit radiance = this frame's scene color + last frame's GI at the hit point × hit albedo
 
 ### 4. Stateful temporal pipeline
-- Preserved previous-frame results using `IPooledRenderTarget`
-- Built ping-pong style history handling for diffuse and specular buffers
-- Combined current-frame and history data to stabilize 1-SPP rendering
+- Per-view history buffers (`IPooledRenderTarget`, keyed by view)
+- Reprojection with depth-based rejection, adaptive `max(1/N, floor)` accumulation, pre-exposure correction and camera-cut reset
+- Luminance moments give a per-pixel variance that steers the à-trous filter
 
 ### 5. Profiling-based optimization
-- Measured GPU cost with **NVIDIA Nsight**
-- Identified major bottlenecks in:
-  - ray marching pass
-  - geometry-aware blur pass
-- Replaced expensive parts of the pipeline with more efficient designs:
-  - **3D ray marching → 2.5D DDA**
-  - **2D blur → separable Gaussian blur**
+- First round (Nsight): **3D ray marching → 2.5D DDA**, **2D blur → separable Gaussian** (1.85 → 0.46 ms)
+- Second round (`ProfileGPU`): the SVGF filter at full resolution cost 1.34 ms; the **half-resolution pipeline** brought it to 0.41 ms with about 1/255 mean image difference
+- Python benchmark harness (`Tools/`) for a repeatable camera, GPU timings and image comparisons
 
 ---
 
@@ -95,15 +89,13 @@ This allowed me to build an engine-level rendering feature as an external plugin
 ### History buffer management
 A temporary RDG texture is reset every frame, so temporal accumulation requires persistent external resources.
 
-To solve that, I used `IPooledRenderTarget` to preserve diffuse/specular history buffers across frames and extracted the current outputs back into history at the end of the pass chain.
+To solve that, I used `IPooledRenderTarget` to keep per-view history across frames: the filtered lighting, plus a second target with luminance moments, history length and view depth. The current outputs are extracted back into history at the end of the pass chain.
 
-### Diffuse / specular separation
-Diffuse and specular components have very different temporal and spatial characteristics.
-
-I separated them into different render targets and histories so that each signal could be filtered and accumulated more appropriately.
+### Diffuse only, demodulated lighting
+The first version traced diffuse and specular separately. Specular rays were picked too rarely on dielectrics and smeared under camera motion, so, like UE's own SSGI, the plugin now traces diffuse only and leaves reflections to SSR/Lumen. Tracing and filtering work on incoming light without albedo, so texture detail never passes through the blur or the accumulation.
 
 ### Low-discrepancy temporal sampling
-To improve convergence and temporal stability, I experimented with low-discrepancy sampling ideas such as **Halton sequence** instead of relying only on naïve per-frame random noise.
+Ray directions use a temporal Halton sequence (bases 2, 3, 5) offset per pixel by a spatial hash (Cranley-Patterson rotation), so each pixel walks a well-distributed sequence over frames instead of independent random numbers.
 
 ---
 
@@ -146,7 +138,22 @@ QueueTextureExtraction
 
 The most important part of this project was not just making GI work, but making it **measurably faster**.
 
-### Bottlenecks found
+### Cost history
+
+| Stage | Pipeline | GPU time | Tool |
+|---|---|---:|---|
+| v1, before optimization | diffuse + specular, 3D ray march, 2D blur | 1.85 ms | Nsight |
+| v1, after optimization | 2.5D DDA, separable blur | 0.46 ms | Nsight |
+| Review rounds | diffuse only, separable blur, adaptive temporal | 0.64 ms | ProfileGPU |
+| SVGF filter | temporal + variance + à-trous x5, full resolution | 1.34 ms | ProfileGPU |
+| Half resolution | trace and filter on 1/4 of the pixels | 0.41 ms | ProfileGPU |
+| Multi-bounce | + GI history lookup at ray hits | 0.44 ms | ProfileGPU |
+| **Current** | à-trous x4 | **0.43 ms** | ProfileGPU |
+
+ProfileGPU rows: render resolution 1400x788, RTX 4070 Ti SUPER, median of several captures. Nsight and ProfileGPU numbers are not directly comparable. The 0.64 ms pipeline produced square, blocky GI artifacts, so the step to 1.34 ms bought quality, and the half-resolution pipeline paid the cost back (details in [Follow-up Improvements](#follow-up-improvements)).
+
+### First round (v1)
+
 Using **NVIDIA Nsight**, I found that the main performance bottlenecks were:
 - the ray marching pass
 - the blur / denoising pass
@@ -155,22 +162,17 @@ Using **NVIDIA Nsight**, I found that the main performance bottlenecks were:
   <img src="Docs/perf_before.png" width="80%" alt="performance Before">
 </p>
 
-### Optimization work
+Optimization work:
 - Converted brute-force **3D ray marching** into a more efficient **2.5D DDA-based traversal**
 - Replaced expensive 2D blur with **separable Gaussian blur**
 - Reduced unnecessary per-step computation inside the inner traversal loop
 - Restructured the pipeline to better fit UE5's RDG workflow
 
-### Result
-- **Before optimization:** 1.85 ms
-- **After optimization:** 0.46 ms
-- **Improvement:** ~75.13%
+Result: **1.85 ms → 0.46 ms** (~75.13%).
 
 <p align="center">
   <img src="Docs/nsight_profile.png" width="48%" alt="Nsight profiling">
   <img src="Docs/perf_after.png" width="48%" alt="Performance After">
-<p align="center">
-  <img src="Docs/final_result.png" width="80%" alt="Final result">
 </p>
 
 ---
@@ -180,14 +182,14 @@ Using **NVIDIA Nsight**, I found that the main performance bottlenecks were:
 After the initial implementation and optimization pass, the pipeline went through a review-driven hardening round focused on trace accuracy and temporal stability.
 
 ### Trace accuracy
-- **Distance-based fade for ray hits.** GI contribution now fades with hit distance (squared falloff reaching zero exactly at the trace limit). The hit distance is computed with a **perspective-correct remap** of the screen-space march fraction using the segment's clip-space `w` endpoints — using the raw screen-space fraction would make the fade view-dependent. The fade is a screen-space confidence/variance control (an intentional bias), not a physical attenuation term, and is softened by roughness for specular since real mirror reflections do not attenuate with distance.
+- **Distance-based fade for ray hits.** GI contribution now fades with hit distance (squared falloff reaching zero exactly at the trace limit). The hit distance is computed with a **perspective-correct remap** of the screen-space march fraction using the segment's clip-space `w` endpoints — using the raw screen-space fraction would make the fade view-dependent. The fade is a screen-space confidence/variance control (an intentional bias), not a physical attenuation term.
 - **Near-plane clipping.** Rays pointing toward the camera could place the segment end point behind the camera (clip `w <= 0`), flipping the perspective divide and marching in a meaningless direction. The traced segment is now clipped against the near plane, and the traced world length is scaled accordingly so the hit-distance remap stays exact.
 
 ### Temporal stability
 - **Per-view history.** History buffers are keyed by `View.GetViewKey()`, so multiple viewports (editor + PIE) no longer overwrite each other's accumulation. Entries from closed viewports are evicted automatically.
-- **Depth-based history rejection.** Each pixel's view depth is stored in the otherwise-unused alpha channel of the diffuse history target. On reprojection it is compared against the depth the surface should have had in the previous frame; a mismatch means the history texel was written by a different (occluding) surface, and history is discarded. This removes disocclusion ghosting at object edges during camera translation.
-- **Neighborhood variance clipping.** Reprojected history can be clamped to the mean ± γσ of the current frame's blurred GI (collected inside the existing blur loop at no extra bandwidth cost). A min/max AABB was evaluated first but produced blocky artifacts: with sparse 1spp GI, any tight neighborhood bound couples the smooth history to kernel-scale noise splotches. The validated default is therefore intentionally loose (γ = 99), which effectively only resets history where the neighborhood is unanimously empty; γ can be lowered for scenes with dynamic lighting.
-- **Longer accumulation.** With rejection handling stale history, the default diffuse temporal blend weight was lowered from 0.025 to **0.0025** (~400-frame convergence), visibly reducing residual noise in the static demo scene.
+- **Depth-based history rejection.** Each pixel's view depth is stored with the history (first in the alpha channel of the lighting history, now in the meta history target). On reprojection it is compared against the depth the surface should have had in the previous frame; a mismatch means the history texel was written by a different (occluding) surface, and history is discarded. This removes disocclusion ghosting at object edges during camera translation.
+- **Neighborhood variance clipping.** Reprojected history can be clamped to the mean ± γσ of the current frame's blurred GI (collected inside the existing blur loop at no extra bandwidth cost). A min/max AABB was evaluated first but produced blocky artifacts: with sparse 1spp GI, any tight neighborhood bound couples the smooth history to kernel-scale noise splotches. The validated default is therefore intentionally loose (γ = 99), which effectively only resets history where the neighborhood is unanimously empty; γ can be lowered for scenes with dynamic lighting. *(Removed later together with the blur; see the SVGF section.)*
+- **Longer accumulation.** With rejection handling stale history, the default diffuse temporal blend weight was lowered from 0.025 to **0.0025** (~400-frame convergence), visibly reducing residual noise in the static demo scene. *(Replaced later by the adaptive weight below; its floor is now 0.02.)*
 - **Reprojection validation** against the real render rect (`View.BufferBilinearUVMinMax`) instead of the 0–1 UV range, plus rejection of points behind the previous camera.
 
 ### Temporal core fixes (second review round)
@@ -254,19 +256,25 @@ UE SSGI takes hit radiance from the *previous* frame's scene color, which alread
 
 ---
 
-## Additional GI Mode Comparison
+## GI Mode Comparison
 
-After optimizing the custom SSGI pipeline, I also compared the result against several UE5 GI configurations in the same test scene.
+The current pipeline was compared with UE5's own GI options in the same scene. The goal is not to claim that the custom SSGI replaces Lumen, but to measure what it costs and how close its image gets, next to UE's built-in screen-space GI.
 
-The purpose of this comparison was not to claim that the custom SSGI is a full replacement for Lumen, but to evaluate how much indirect lighting and color bleeding it can provide at a lower rendering cost in a controlled screen-space scenario.
+### Setup
 
-### Re-measurement with the current pipeline (v2)
-
-Measured with `Tools/ssgi_benchmark.py`: same camera (input locked, FOV 70 so only the inside of the box is visible), 1920x1080 window, TSR render resolution 1400x788, RTX 4070 Ti SUPER, VSync off, median of 9 ProfileGPU captures after 600 warm-up frames. The demo map's post process volume overrides the GI method, so the harness switches it on the volume (`--gi=none|ssgi|lumen`); reflections are SSR in every mode. Custom SSGI uses the current defaults (half resolution, 4 à-trous iterations, multi-bounce).
+Measured with `Tools/ssgi_benchmark.py` (commands in [Reproducing the measurements](#reproducing-the-measurements)):
+- Same camera every run: player input locked, FOV 70 so only the inside of the box is visible (with the outside in view, the bright exterior adds red fireflies)
+- 1920x1080 window, TSR render resolution 1400x788, RTX 4070 Ti SUPER, VSync off
+- 600 warm-up frames, then the median of 9 `ProfileGPU` captures
+- The demo map's post process volume overrides the GI method, so the harness switches it on the volume (`--gi=none|ssgi|lumen`); reflections are SSR in every mode
+- Custom SSGI uses the current defaults (half resolution, 4 à-trous iterations, multi-bounce)
+- UE SSGI at Epic quality (`r.SSGI.Quality 3`: 16 rays per half-resolution pixel) and at `r.SSGI.Quality 1` (4 rays per half-resolution pixel); Custom traces 1 ray per half-resolution pixel
 
 <p align="center">
   <img src="Docs/GI_Mode_Comparison_v2.png" width="100%" alt="No GI, Custom SSGI, UE SSGI Quality 1 and 3, Lumen, and ceiling close-ups">
 </p>
+
+### GPU cost
 
 | Mode | GI passes (graphics queue) | Async compute | Replaced passes | Net vs No GI |
 |---|---:|---:|---|---:|
@@ -274,24 +282,51 @@ Measured with `Tools/ssgi_benchmark.py`: same camera (input locked, FOV 70 so on
 | **Custom SSGI** (1 ray / half-res px) | **0.43 ms** | - | none (SSAO and DFAO still run) | **+0.43 ms** |
 | UE SSGI, Quality 1 (4 rays / half-res px) | 0.18 ms | - | SSAO (-0.10 ms) | +0.08 ms |
 | UE SSGI, Quality 3 = Epic (16 rays / half-res px) | 0.45 ms (0.24-0.88) | - | SSAO (-0.10 ms) | +0.35 ms |
-| Lumen | 0.25 ms | +1.46 ms | SSAO (-0.10 ms), DFAO (-0.17 ms) | about 0 on graphics, +1.46 ms async |
+| Lumen (hardware ray tracing) | 0.25 ms | +1.46 ms | SSAO (-0.10 ms), DFAO (-0.17 ms) | about 0 on graphics, +1.46 ms async |
 
-Whole-frame GPU time is not in the table. It moved by up to 1 ms between runs of the *same* mode (No GI: 4.21 ms and 5.21 ms), which is larger than most of the differences; the GI passes themselves repeat within about 0.01 ms.
+Whole-frame GPU time is not in the table. It moved by up to 1 ms between runs of the *same* mode (No GI: 4.21 ms and 5.21 ms), more than most of the differences; the GI passes themselves repeat within about 0.01 ms.
 
-- **Cost:** about the same as UE SSGI at Epic quality, more than Quality 1. Per ray, UE's trace is far cheaper: `SSGI 700x394` takes 0.04 ms for 4 rays per pixel, while `CustomSSGI_RayMarch` takes 0.19 ms for 1 ray per pixel (~20x per ray). UE marches 8 steps through HZB mips in compute shaders; this plugin marches 40 linear steps through the full-resolution depth buffer in a pixel shader. HZB tracing / compute conversion is the clear next optimization.
-- **Ceiling (lit only indirectly):** Custom (sRGB mean 125, 118, 129) is close to Lumen (114, 107, 102) and smooth. UE SSGI is darker and bluer (69, 64, 110) and still grainy at 16 rays per pixel. The SVGF filter with long temporal accumulation is what makes one ray per pixel smooth. The price is slower reaction to lighting changes than UE's short history.
-- **Statue:** Custom and UE SSGI show green/red bleeding from the side walls; Lumen lights it neutrally.
+- **Cost:** about the same as UE SSGI at Epic quality, more than Quality 1.
+- **Per ray, UE's trace is far cheaper:** `SSGI 700x394` takes 0.04 ms for 4 rays per pixel, while `CustomSSGI_RayMarch` takes 0.19 ms for 1 ray per pixel (about 20x per ray). UE marches 8 steps through HZB mips in a compute shader; this plugin marches 40 linear steps through the full-resolution depth buffer in a pixel shader. HZB tracing in a compute shader is the clear next optimization.
 
-### First version (v1) comparison, kept for history
+### Image error against Lumen
 
-### Compared modes
+`Tools/compare_gi_images.py` compares each mode's final image with the Lumen image inside fixed regions. Lumen is the reference because it is the most complete GI in the engine (hardware ray tracing, sees off-screen geometry), not because it is ground truth.
 
-* **No GI**: Direct light only baseline
-* **Lumen**: UE5's high-quality GI baseline
-* **UE5 Screen-Space GI (Beta)**: Built-in screen-space GI comparison
-* **Custom SSGI**: My custom RDG-based screen-space GI implementation
+<p align="center">
+  <img src="Docs/GI_Error_Regions.png" width="70%" alt="Measurement regions on the Lumen image">
+</p>
 
-### Visual comparison
+Metrics on the 8-bit sRGB images: **luma** = mean luma relative to Lumen (1.00 = same brightness), **MAE** = mean absolute difference over R, G, B (0-255, lower is closer), **PSNR** in dB (higher is closer), **grain** = RMS of luma minus a 3 px Gaussian blur of it (high-frequency noise, measured on the image itself).
+
+| Region | Metric | No GI | **Custom SSGI** | UE SSGI Q1 | UE SSGI Q3 |
+|---|---|---:|---:|---:|---:|
+| Ceiling (indirect only) | luma vs Lumen | 0.00 | **1.13** | 0.61 | 0.59 |
+| | MAE | 110.8 | **18.9** | 45.5 | 46.1 |
+| | PSNR | 6.7 | **20.8** | 13.3 | 13.2 |
+| | grain (Lumen 0.88) | 0.17 | **0.80** | 2.60 | 1.37 |
+| Floor in shadow (indirect only) | luma vs Lumen | 0.58 | 0.81 | 0.93 | 0.91 |
+| | MAE | 22.1 | **11.7** | 40.4 | 39.8 |
+| | PSNR | 20.5 | **25.0** | 13.9 | 14.0 |
+| Statue, shadow side | luma vs Lumen | 0.04 | 0.36 | 0.70 | 0.69 |
+| | MAE | 16.0 | 12.7 | 12.5 | **12.1** |
+| | PSNR | 23.7 | 25.3 | 25.2 | **25.4** |
+| Directly lit walls (3 regions) | MAE | 0.9-3.9 | 1.0-4.0 | 0.8-4.2 | 0.8-4.2 |
+| Full frame | luma vs Lumen | 0.82 | **1.00** | 0.96 | 0.96 |
+| | MAE | 15.5 | **6.6** | 10.4 | 10.4 |
+| | PSNR | 16.9 | **25.3** | 21.1 | 21.1 |
+
+Grain is listed only for the ceiling: on the floor, the walls and the statue it is dominated by real detail (soft-shadow dithering, texture, geometry) and is about the same in every mode, No GI included.
+
+- **Ceiling:** Custom is 13% brighter than Lumen with a similar neutral tone (sRGB 130, 124, 131 vs 117, 111, 107). UE SSGI is 40% darker and blue (68, 62, 104). Custom's grain (0.80) is at Lumen's level (0.88); UE SSGI goes from 2.60 to 1.37 with 4x the rays but stays grainier. SVGF with long temporal accumulation is what makes one ray per pixel smooth; the price is slower reaction to lighting changes than UE's short history.
+- **Floor shadow:** Custom is closest (MAE 11.7) but tinted purple by the red and blue walls (55, 37, 66 vs Lumen's neutral 54, 53, 52). UE SSGI has the right brightness but a much stronger purple tint (78, 33, 129).
+- **Statue:** Custom's weak spot. The shadow side gets only 36% of Lumen's brightness (UE SSGI 70%). The cause is not isolated yet; rays that leave the screen return nothing (no off-screen or sky fallback), which hits concave, self-occluded geometry hardest. MAE is similar in all modes because the region is dark.
+- **Direct-lit walls** change by only 1-4 levels in every mode, so the full-frame numbers are driven by the indirectly lit regions.
+
+<details>
+<summary>First version (v1) comparison, kept for history</summary>
+
+These numbers are from the first version of the pipeline (diffuse + specular, separable blur), measured with **UE5 stat GPU Graphics Queue Total Avg** on an **RTX 4070 Ti**, from a different camera.
 
 <p align="center">
   <img src="Docs/Lumen_Screenshot.png" width="48%" alt="UE5 Lumen">
@@ -303,26 +338,16 @@ Whole-frame GPU time is not in the table. It moved by up to 1 ms between runs of
   <img src="Docs/UE5_SS_Screenshot.png" width="48%" alt="UE5 Screen-Space GI">
 </p>
 
-### v1 performance comparison
-
-These numbers are from the first version of the pipeline (before the review rounds) and are kept for history. Rendering time was measured using **UE5 stat GPU Graphics Queue Total Avg** on an **RTX 4070 Ti** environment.
-
 | Mode                | Rendering Time (Avg.) |   vs Lumen | Extra vs No GI | Estimated FPS |
 | ------------------- | --------------------: | ---------: | -------------: | ------------: |
 | No GI               |               4.56 ms |    -29.31% |              - |        219.30 |
 | Lumen               |               6.43 ms |          - |       +1.87 ms |        155.52 |
 | UE5 Screen-Space GI |               5.34 ms |     -17.0% |       +0.78 ms |        187.27 |
-| Custom SSGI         |           **5.03 ms** | **-21.8%** |   **+0.47 ms** |    **198.81** |
+| Custom SSGI         |               5.03 ms |     -21.8% |       +0.47 ms |        198.81 |
 
-> Lower rendering time is faster.
-> `Extra vs No GI` represents the additional rendering cost over the direct-light-only baseline.
+The whole-frame numbers in this table turned out to vary by about 1 ms between runs of the same mode (see above), so the v2 comparison reports the GI passes instead.
 
-### Analysis
-
-The custom SSGI result is not intended to replace Lumen as a general-purpose GI solution.
-However, in this test scene, it produced visible indirect lighting and color bleeding with only **+0.47 ms** over the direct-light-only baseline, while showing **21.8% lower rendering time than Lumen**.
-
-This suggests that a custom screen-space GI pipeline can be useful as a lightweight GI option for selected scenes where screen-space limitations are acceptable.
+</details>
 
 ---
 
@@ -333,8 +358,8 @@ This suggests that a custom screen-space GI pipeline can be useful as a lightwei
 - **Graphics Framework:** RDG (Render Dependency Graph)
 - **Engine Hook:** `FSceneViewExtension`
 - **Shader Language:** HLSL / `.usf`
-- **Profiling / Debugging:** NVIDIA Nsight
-- **Concepts:** G-Buffer reconstruction, screen-space ray marching, temporal accumulation, denoising, low-discrepancy sampling
+- **Profiling / Debugging:** NVIDIA Nsight, UE `ProfileGPU`, Python benchmark harness (UE Python + Pillow)
+- **Concepts:** G-Buffer reconstruction, screen-space ray marching, SVGF (temporal accumulation, variance estimation, à-trous wavelet), albedo demodulation, joint bilateral upsampling, multi-bounce from history, low-discrepancy sampling
 
 ---
 
@@ -347,8 +372,12 @@ Content/
   NewMap1.umap
   ...
 Docs/
-  final_result.png
+  final_result_v2.png
+  GI_Mode_Comparison_v2.png
+  GI_Error_Regions.png
   nsight_profile.png
+  UE_SSGI_Comparison.md
+  CustomSSGI_Review.md
 Plugins/
   CustomSSGI/
     CustomSSGI.uplugin
@@ -367,6 +396,10 @@ Source/
   Test4/
   Test4.Target.cs
   Test4Editor.Target.cs
+Tools/
+  ssgi_benchmark.py
+  parse_profilegpu.py
+  compare_gi_images.py
 README.md
 ```
 
@@ -396,17 +429,24 @@ Defines the custom view extension.
 ### `Plugins/CustomSSGI/Source/CustomSSGI/Private/CustomSSGIViewExtension.cpp`
 Core rendering implementation.
 - custom post-process callback
-- RDG pass creation
+- RDG pass creation (five passes, half-resolution view rect)
 - render target allocation
+- console variables
 - fullscreen pass execution
 - history extraction
 
 ### `Plugins/CustomSSGI/Shaders/CustomSSGI.usf`
 Shader implementation for:
-- ray marching
-- denoising
-- temporal accumulation
-- composition
+- ray marching with representative-pixel selection and multi-bounce (`MainPS`)
+- temporal accumulation and luminance moments (`TemporalPS`)
+- spatial variance estimate for short histories (`VariancePS`)
+- à-trous wavelet filter (`AtrousPS`)
+- joint bilateral upsample, albedo re-modulation and debug views (`CompositePS`)
+
+### `Tools/`
+- `ssgi_benchmark.py`: runs inside `-game` through UE Python. Locks the camera, switches the GI mode, takes `ProfileGPU` captures and screenshots, then quits
+- `parse_profilegpu.py`: median / min / max of per-pass GPU times and queue frame times from the log
+- `compare_gi_images.py`: per-region error of each mode's screenshot against a reference mode (Lumen)
 
 ---
 
@@ -425,6 +465,29 @@ Shader implementation for:
 5. Launch the Unreal Editor
 6. Open the demo map (`NewMap1`)
 7. Run in PIE / standalone and inspect the custom SSGI result
+
+### Reproducing the measurements
+Each run starts the demo map in `-game`, waits 600 frames, writes `ProfileGPU` captures to the log and screenshots to `Saved/Screenshots/SSGIBench/<label>/`, then quits.
+
+```powershell
+Start-Process -Wait "<UE_5.7>\Engine\Binaries\Win64\UnrealEditor.exe" -ArgumentList "`"$PWD\Test4.uproject`" /Game/NewMap1 -game -windowed -ResX=1920 -ResY=1080 -nosplash -log -abslog=`"$PWD\Saved\custom.log`" -ExecCmds=`"py $PWD\Tools\ssgi_benchmark.py --label=custom --fov=70 --profiles=9 --gi=none`""
+```
+
+Other modes change only `-ExecCmds` (and the log name); `<repo>` is the repository folder:
+- No GI: `r.CustomSSGI.Enable 0, py <repo>/Tools/ssgi_benchmark.py --label=nogi --fov=70 --profiles=9 --gi=none --shots=final`
+- UE SSGI Epic: `r.CustomSSGI.Enable 0, py <repo>/Tools/ssgi_benchmark.py --label=ssgi_q3 --fov=70 --profiles=9 --gi=ssgi --shots=final`
+- UE SSGI Quality 1: `r.CustomSSGI.Enable 0, r.SSGI.Quality 1, py <repo>/Tools/ssgi_benchmark.py --label=ssgi_q1 --fov=70 --profiles=9 --gi=ssgi --shots=final`
+- Lumen: `r.CustomSSGI.Enable 0, py <repo>/Tools/ssgi_benchmark.py --label=lumen --fov=70 --profiles=9 --gi=lumen --shots=final`
+
+Then:
+
+```powershell
+python Tools/parse_profilegpu.py Saved/custom.log --match "^DiffuseIndirectAndAO" --match "^ScreenSpace AO"
+```
+
+```powershell
+python Tools/compare_gi_images.py --ref lumen --modes nogi custom ssgi_q1 ssgi_q3
+```
 
 ### Clone / Rebuild Verification
 This workflow was tested by:
@@ -456,7 +519,10 @@ This is a **graphics programming prototype**, not a production replacement for U
 Current limitations include:
 - screen-space techniques cannot recover information outside the visible frame
 - moving objects are not yet velocity-reprojected (the demo scene is static; camera motion, including translation, is fully reprojected)
-- rays that miss return zero radiance — there is no sky/probe fallback yet, so the technique loses energy compared to a reference
+- rays that miss return zero radiance — there is no sky/probe fallback yet, so the technique loses energy compared to a reference; in the comparison the statue's shadow side gets only 36% of Lumen's brightness
+- the long temporal accumulation that makes one ray per pixel smooth also makes indirect light react slowly to lighting changes (extra bounces even more so)
+- bright surfaces next to the view (e.g. the red wall, or the scene outside the box) produce firefly speckles that the half-resolution filter averages out less
+- per ray, the linear depth-buffer march is about 20x more expensive than UE SSGI's HZB trace
 - hit radiance is taken from the camera-facing scene color, which assumes hit surfaces are roughly Lambertian
 - quality/performance trade-offs still depend on scene conditions
 - production use would require more robustness, validation, and scalability work
