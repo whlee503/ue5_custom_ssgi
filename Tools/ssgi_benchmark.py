@@ -3,7 +3,16 @@ Custom SSGI 자동 측정 하네스.
 
 게임(-game)을 띄운 뒤 콘솔에서 실행한다:
     UnrealEditor.exe Test4.uproject /Game/NewMap1 -game -windowed -ResX=1920 -ResY=1080
-        -ExecCmds="py <이 파일 경로>"
+        -ExecCmds="py <이 파일 경로> [--label=이름] [--fov=도] [--shots=final,gi_only,...] [--profiles=N]"
+
+인자:
+  --label  스크린샷 하위 폴더 이름 (Saved/Screenshots/SSGIBench/<label>/). 모드별 비교 측정에 쓴다.
+  --fov    카메라 수평 FOV(도). 기본은 PlayerStart 카메라 그대로(90).
+  --shots  찍을 스크린샷 이름 목록 (기본: 전부). 다른 GI 모드는 final만 의미가 있다.
+  --profiles  ProfileGPU 횟수 (기본 5)
+  --gi     none | lumen | ssgi. 맵의 포스트 프로세스 볼륨이 GI 방식을 덮어쓰고 있어서
+           r.DynamicGlobalIlluminationMethod 콘솔 변수는 무시된다. 볼륨 설정을 직접 바꾼다.
+측정 모드(GI 방식 등)는 -ExecCmds에서 py 앞에 콘솔 명령으로 지정한다.
 
 하는 일 (프레임 기준 스케줄):
   1. 셰이더 워밍업과 GI 수렴을 기다린다.
@@ -17,14 +26,34 @@ Custom SSGI 자동 측정 하네스.
 """
 
 import os
+import sys
 import unreal
 
+
+def parse_args(argv):
+    args = {}
+    for arg in argv[1:]:
+        if arg.startswith("--") and "=" in arg:
+            key, value = arg[2:].split("=", 1)
+            args[key] = value
+    return args
+
+
+ARGS = parse_args(sys.argv)
+FOV = float(ARGS["fov"]) if "fov" in ARGS else None
+GI_METHODS = {
+    "none": unreal.DynamicGlobalIlluminationMethod.NONE,
+    "lumen": unreal.DynamicGlobalIlluminationMethod.LUMEN,
+    "ssgi": unreal.DynamicGlobalIlluminationMethod.SCREEN_SPACE,
+}
+GI_METHOD = GI_METHODS[ARGS["gi"]] if "gi" in ARGS else None
+
 WARMUP_FRAMES = 600          # 셰이더 컴파일 대기 + 누적 수렴
-PROFILE_COUNT = 5            # ProfileGPU 횟수 (중앙값을 쓰기 위해 여러 번)
+PROFILE_COUNT = int(ARGS.get("profiles", 5))  # ProfileGPU 횟수 (중앙값을 쓰기 위해 여러 번, --profiles로 변경)
 PROFILE_INTERVAL = 30        # ProfileGPU 사이 간격 (프레임)
 SETTLE_FRAMES = 120          # 디버그 뷰 전환 후 스크린샷까지 대기 (뷰 전환은 출력만 바꾸지만 여유를 둔다)
 
-SHOT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "Screenshots", "SSGIBench")
+SHOT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "Screenshots", "SSGIBench", ARGS.get("label", ""))
 # (파일 이름, 실행할 명령들)
 SHOTS = [
     ("final", ["r.CustomSSGI.DebugView 0"]),
@@ -50,7 +79,10 @@ def build_schedule():
         schedule.append((frame, "ProfileGPU"))
         frame += PROFILE_INTERVAL
 
+    wanted = ARGS["shots"].split(",") if "shots" in ARGS else None
     for name, cmds in SHOTS:
+        if wanted is not None and name not in wanted:
+            continue
         for cmd in cmds:
             schedule.append((frame, cmd))
         frame += SETTLE_FRAMES
@@ -88,14 +120,31 @@ class Runner:
         controller.set_ignore_move_input(True)
         self.input_locked = True
         unreal.log("[SSGIBench] player input locked")
+        if GI_METHOD is not None:
+            self.set_gi_method(controller.get_world())
+        if FOV is not None:
+            # APlayerController::FOV 콘솔 명령 (카메라 매니저의 고정 FOV를 바꾼다)
+            unreal.SystemLibrary.execute_console_command(controller, "fov {}".format(FOV))
+
+    @staticmethod
+    def set_gi_method(world):
+        for volume in unreal.GameplayStatics.get_all_actors_of_class(world, unreal.PostProcessVolume):
+            settings = volume.get_editor_property("settings")
+            unreal.log("[SSGIBench] {}: GI override {} {} -> {}".format(
+                volume.get_name(),
+                settings.get_editor_property("override_dynamic_global_illumination_method"),
+                settings.get_editor_property("dynamic_global_illumination_method"), GI_METHOD))
+            settings.set_editor_property("override_dynamic_global_illumination_method", True)
+            settings.set_editor_property("dynamic_global_illumination_method", GI_METHOD)
+            volume.set_editor_property("settings", settings)
 
     @staticmethod
     def log_camera(controller):
         if controller is None or controller.player_camera_manager is None:
             return
         camera = controller.player_camera_manager
-        unreal.log("[SSGIBench] camera location {} rotation {}".format(
-            camera.get_camera_location(), camera.get_camera_rotation()))
+        unreal.log("[SSGIBench] camera location {} rotation {} fov {:.1f}".format(
+            camera.get_camera_location(), camera.get_camera_rotation(), camera.get_fov_angle()))
 
     def tick(self, delta_seconds):
         self.frame += 1
@@ -112,4 +161,5 @@ class Runner:
 
 
 os.makedirs(SHOT_DIR, exist_ok=True)
+unreal.log("[SSGIBench] args {}".format(ARGS))
 _runner = Runner()
