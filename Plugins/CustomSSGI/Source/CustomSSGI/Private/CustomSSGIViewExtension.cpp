@@ -50,9 +50,10 @@ static TAutoConsoleVariable<int32> CVarCustomSSGIAdaptiveTemporal(
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<int32> CVarCustomSSGIAtrousIterations(
-	TEXT("r.CustomSSGI.Atrous.Iterations"), 5,
-	TEXT("Number of a-trous wavelet iterations (step 1, 2, 4, ...). 5 covers a 65x65 pixel footprint. ")
-	TEXT("0 disables spatial filtering (temporal accumulation only). Default 5."),
+	TEXT("r.CustomSSGI.Atrous.Iterations"), 4,
+	TEXT("Number of a-trous wavelet iterations (step 1, 2, 4, ...). 4 covers 33x33 trace pixels ")
+	TEXT("(66x66 screen pixels at half resolution; 5 iterations reached 130x130 and over-blurred). ")
+	TEXT("0 disables spatial filtering (temporal accumulation only). Default 4."),
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<float> CVarCustomSSGIPhiLuminance(
