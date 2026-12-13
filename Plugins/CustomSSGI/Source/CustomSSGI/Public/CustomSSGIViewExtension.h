@@ -33,6 +33,8 @@ private:
 		TRefCountPtr<IPooledRenderTarget> Diffuse;
 		TRefCountPtr<IPooledRenderTarget> Specular;
 		uint64 LastUsedFrame = 0;
+		// 히스토리를 기록한 프레임의 View.PreExposure (0이면 아직 기록 없음)
+		float PreExposure = 0.0f;
 	};
 
 	// 멀티 뷰포트(에디터/PIE 동시 사용) 시 뷰끼리 히스토리를 덮어쓰지 않도록

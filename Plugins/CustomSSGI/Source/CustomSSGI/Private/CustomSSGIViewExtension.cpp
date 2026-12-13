@@ -12,6 +12,9 @@
 
 #include "SceneView.h"
 
+// FViewInfo (PreExposure 접근용, Renderer Private 헤더)
+#include "SceneRendering.h"
+
 DECLARE_GPU_STAT_NAMED(Stat_CustomSSGI, TEXT("Custom_SSGI Total"));
 
 // ================== 런타임 튜닝용 콘솔 변수 (r.CustomSSGI.*) ==================
@@ -147,6 +150,7 @@ class FCustomSSGIDenoiseYPS : public FGlobalShader
 		SHADER_PARAMETER(int32, AdaptiveTemporal)
 		SHADER_PARAMETER(float, TemporalClampGamma)
 		SHADER_PARAMETER(int32, DebugView)
+		SHADER_PARAMETER(float, HistoryPreExposureCorrection)
 
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
@@ -226,6 +230,13 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 						AddClearRenderTargetPass(GraphBuilder, CurrentHistorySpecular, FLinearColor::Black);
 					}
 
+					// 히스토리는 기록 당시 PreExposure 단위로 저장되어 있으므로 현재 단위로 환산할 비율을 구한다.
+					// 포스트프로세스 콜백의 View는 렌더러 내부의 FViewInfo다.
+					const float CurrentPreExposure = static_cast<const FViewInfo&>(View).PreExposure;
+					const float HistoryPreExposureCorrection = (History->PreExposure > 0.0f)
+						? CurrentPreExposure / History->PreExposure
+						: 1.0f;
+
 					// 세 패스가 공유하는 씬 텍스처 파라미터와 샘플러
 					FSceneTextureShaderParameters SceneTextureParams = CreateSceneTextureShaderParameters(GraphBuilder, View, ESceneTextureSetupMode::All);
 					FRHISamplerState* BilinearClampSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
@@ -303,6 +314,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					PassYParams->AdaptiveTemporal = CVarCustomSSGIAdaptiveTemporal.GetValueOnRenderThread();
 					PassYParams->TemporalClampGamma = CVarCustomSSGIClampGamma.GetValueOnRenderThread();
 					PassYParams->DebugView = CVarCustomSSGIDebugView.GetValueOnRenderThread();
+					PassYParams->HistoryPreExposureCorrection = HistoryPreExposureCorrection;
 
 					TShaderMapRef<FCustomSSGIDenoiseYPS> PixelShaderY(GetGlobalShaderMap(View.GetFeatureLevel()));
 					FPixelShaderUtils::AddFullscreenPass(
@@ -315,6 +327,7 @@ void FCustomSSGIViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass
 					// History는 힙(TUniquePtr)에 있으므로 그래프 실행 시점까지 포인터가 안전하다.
 					GraphBuilder.QueueTextureExtraction(PureDiffuse, &History->Diffuse);
 					GraphBuilder.QueueTextureExtraction(PureSpecular, &History->Specular);
+					History->PreExposure = CurrentPreExposure;
 
 					// 디노이즈까지 완료된 최종 텍스처를 다음 포스트 프로세스 단계로 전달
 					return FScreenPassTexture(FinalTexture, SceneColor.ViewRect);

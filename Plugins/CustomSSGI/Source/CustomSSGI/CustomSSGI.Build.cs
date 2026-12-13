@@ -14,6 +14,10 @@ public class CustomSSGI : ModuleRules
         string RendererPrivatePath = Path.Combine(GetModuleDirectory("Renderer"), "Private");
         PrivateIncludePaths.Add(RendererPrivatePath);
 
+        // SceneRendering.h(FViewInfo, PreExposure 접근)가 Renderer/Internal 헤더를 포함한다
+        string RendererInternalPath = Path.Combine(GetModuleDirectory("Renderer"), "Internal");
+        PrivateIncludePaths.Add(RendererInternalPath);
+
         PublicDependencyModuleNames.AddRange(
             new string[]
             {

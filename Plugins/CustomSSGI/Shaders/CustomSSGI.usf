@@ -13,6 +13,7 @@ float DiffuseTemporalAlpha; // r.CustomSSGI.Temporal.DiffuseAlpha (적응형 모
 int AdaptiveTemporal;       // r.CustomSSGI.Temporal.Adaptive (1: 1/N 적응형 블렌드, 0: 고정 알파)
 float TemporalClampGamma;   // r.CustomSSGI.Temporal.ClampGamma (<= 0 이면 클램핑 끔)
 int DebugView;              // r.CustomSSGI.DebugView (0: 끔, 나머지는 DenoiseY_PS 하단 참고)
+float HistoryPreExposureCorrection; // 현재 PreExposure / 히스토리 기록 당시 PreExposure
 
 // ==========================================
 // 몬테카를로 샘플링을 위한 난수 생성기 (White Noise)
@@ -655,6 +656,12 @@ void DenoiseY_PS(
     float4 HistorySpecularSample = HistorySpecularTexture.SampleLevel(CommonSampler, PastUV, 0);
     float3 HistorySpecular = HistorySpecularSample.rgb;
     float PrevHistoryLength = HistorySpecularSample.a;
+
+    // 씬 컬러는 View.PreExposure가 곱해진 값이라 GI 히스토리도 기록 당시 노출 단위로 저장되어 있다.
+    // 자동 노출로 PreExposure가 바뀌면 현재 단위로 환산해야 긴 누적이 옛 밝기를 끌고 오지 않는다.
+    // (UE SSGI의 PrevSceneColorPreExposureCorrection과 같은 처리)
+    HistoryDiffuse *= HistoryPreExposureCorrection;
+    HistorySpecular *= HistoryPreExposureCorrection;
 
     // ==========================================
     // 히스토리 유효성 검증 (Disocclusion 기각)
